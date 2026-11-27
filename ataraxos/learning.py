@@ -1,0 +1,144 @@
+"""Single-epoch recurrent self-play with analytic KL and clipped importance ratios."""
+import math
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+from torch.nn import functional as F
+
+from .arena import Cmd
+from .policy import divergence, logs
+
+
+@dataclass
+class Recipe:
+    envs: int = 512
+    threads: int = 12
+    width: int = 256
+    layers: int = 1
+    chunk: int = 64
+    chunks: int = 2
+    minibatch: int = 128
+    lr: float = 0.00035
+    lr_floor: float = 0.1
+    anneal: int = 1500
+    beta: float = 0.06
+    alpha: float = 0.06
+    alpha_dir: float = 0.028
+    alpha_dist: float = 0.014
+    alpha_tail: float = 0.002
+    adv_lambda: float = 0.96
+    value_lambda: float = 0.99
+    delta: float = 0.01
+    epsilon_max: float = 2.
+    ppo_clip: float = 0.2
+    algo: str = "ripo"
+    value_weight: float = 0.5
+    auxiliary_weight: float = 0.1
+    grad_clip: float = 1.
+    filter_quantile: float = 0.
+    ema: float = 0.999
+    ema_warmup: bool = True
+    historical: float = 0.2
+    snapshot_every: int = 50
+    pool_size: int = 6
+    aim_bias: float = 1.1
+    bf16: bool = True
+    compile: bool = False
+
+    def validate(self):
+        if min(self.envs, self.threads, self.width, self.chunk, self.chunks, self.minibatch, self.anneal,
+               self.snapshot_every, self.pool_size) < 1 or self.layers not in (1, 2):
+            raise ValueError("Invalid training dimensions")
+        if not (0 <= self.adv_lambda <= 1 and 0 <= self.value_lambda <= 1
+                and 0 <= self.filter_quantile < 1 and 0 <= self.ema < 1
+                and 0 <= self.historical <= 1 and self.algo in ("ripo", "ppo")
+                and self.lr > 0 and 0 < self.lr_floor <= 1 and self.grad_clip > 0
+                and self.delta > 0 and self.epsilon_max > 0 and 0 < self.ppo_clip < 1):
+            raise ValueError("Invalid training coefficients")
+        return self
+
+    def schedule(self, i):
+        progress = min(i / (self.anneal - 1), 1.) if self.anneal > 1 else 1.
+        weight = .5 * (1 + math.cos(math.pi * progress))
+        alphas = tuple(self.alpha_tail + (x - self.alpha_tail) * weight
+                       for x in (self.alpha, self.alpha_dir, self.alpha_dist))
+        return self.lr * (self.lr_floor + (1 - self.lr_floor) * weight), alphas
+
+
+def lambda_returns(values, scores, done, lam):
+    """Undiscounted truncated lambda returns with soft terminal W/D/L labels."""
+    # The lower triangular recurrence is small, and evaluating it on CPU
+    # avoids hundreds of synchronized tiny GPU launches per rollout.
+    out = np.empty_like(scores, dtype=np.float32)
+    end = values[-1].copy()
+    for t in range(len(scores) - 1, -1, -1):
+        end = np.where(done[t], scores[t], (1 - lam) * values[t + 1] + lam * end)
+        out[t] = end
+    return out
+
+
+def auxiliary_targets(hp, done, horizon=12):
+    """Short-future and terminal/bootstrapped health-difference targets."""
+    t = np.arange(len(done))[:, None]
+    end = np.minimum.accumulate(np.where(done, t, len(done))[::-1], axis=0)[::-1]
+    take = np.minimum(np.minimum(end, len(done) - 1), t + horizon)
+    short = np.take_along_axis(hp, take[..., None], axis=0)
+    final = np.take_along_axis(hp, np.minimum(end, len(done) - 1)[..., None], axis=0)
+    valid = np.broadcast_to((end < len(done))[..., None], final.shape)
+    return np.stack((short, final), axis=-1), valid
+
+
+def segments(chunk_ids, done, chunk_len):
+    """Pack each episode fragment independently, preserving chunk start state."""
+    starts, ends, seats, initial = [], [], [], []
+    for chunk, seat in chunk_ids:
+        lo = chunk * chunk_len
+        hi = lo + chunk_len
+        breaks = np.flatnonzero(done[lo:hi - 1, seat]) + lo + 1
+        for index, (a, b) in enumerate(zip(np.r_[lo, breaks], np.r_[breaks, hi])):
+            starts.append(a)
+            ends.append(b)
+            seats.append(seat)
+            initial.append(chunk if index == 0 else -1)
+    length = np.asarray(ends) - starts
+    grid = np.arange(length.max())[:, None]
+    return (np.minimum(grid + starts, np.asarray(ends) - 1), np.asarray(seats),
+            grid < length, np.asarray(initial))
+
+
+def objective(new_logits, value, aux, old_logits, action, legal, advantage, target,
+              aux_target, aux_valid, active, selected, policy, cfg, alphas):
+    def mean(x, mask):
+        return (x * mask).sum() / mask.sum().clamp_min(1)
+
+    dist, old = logs(new_logits, legal), logs(old_logits, legal)
+    log_new, log_old = policy.logp(dist, action), policy.logp(old, action)
+    ratio = (log_new - log_old).clamp(-20., 20.).exp()
+    epsilon = (cfg.delta * (-log_old).clamp_max(40.).exp()).sqrt().clamp_max(cfg.epsilon_max)
+    if cfg.algo == "ppo":
+        epsilon = torch.full_like(epsilon, cfg.ppo_clip)
+    clipped = ratio.clamp(1 - epsilon, 1 + epsilon)
+    policy_loss = -mean(torch.minimum(advantage * ratio, advantage * clipped), selected)
+    bce = mean(F.binary_cross_entropy_with_logits(value, target, reduction="none"), active)
+    aux_loss = value.new_zeros(())
+    if aux is not None:
+        short = mean((aux[..., 0] - aux_target[..., 0]).square(), active)
+        final = mean((aux[..., 1] - aux_target[..., 1]).square(), active & aux_valid)
+        aux_loss = (short + final) / 2
+    kl, magnets, entropies = divergence(dist, old, legal)
+    kl = mean(kl, active)
+    magnets = tuple(mean(m, active) for m in magnets)
+    entropy = tuple(mean(e, active) for e in entropies)
+    loss = policy_loss + cfg.value_weight * bce + cfg.auxiliary_weight * aux_loss + cfg.beta * kl \
+        + sum(a * k for a, k in zip(alphas, magnets))
+    clipped_mask = ((ratio - 1).abs() > epsilon).float()
+    movement = action[..., 0] <= Cmd.MOVE
+    metrics = dict(loss=loss, policy_loss=policy_loss, value_bce=bce, aux_loss=aux_loss, anchor_kl=kl,
+                   clip_move=mean(clipped_mask, active & movement),
+                   clip_skill=mean(clipped_mask, active & ~movement),
+                   filter_retained=selected.sum()/active.sum().clamp_min(1))
+    for name, k, ent in zip(("cmd", "dir", "dist"), magnets, entropy):
+        metrics[f"magnet_{name}"] = k
+        metrics[f"entropy_{name}"] = ent
+    return loss, metrics
