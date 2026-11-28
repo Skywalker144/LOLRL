@@ -11,19 +11,22 @@
       "imports": {
         "three": "/static/vendor/build/three.module.min.js",
         "three/addons/": "/static/vendor/examples/jsm/",
-        "/static/animation.js": "/static/animation.js?v=lol2",
-        "/static/arena.js": "/static/arena.js?v=lol2",
-        "/static/camera.js": "/static/camera.js?v=lol2",
-        "/static/effects.js": "/static/effects.js?v=lol2",
-        "/static/fighter.js": "/static/fighter.js?v=lol2",
-        "/static/overlay.js": "/static/overlay.js?v=lol2",
-        "/static/scene.js": "/static/scene.js?v=lol2",
-        "/static/world-effects.js": "/static/world-effects.js?v=lol2"
+        "/static/animation.js": "/static/animation.js?v=lol4",
+        "/static/arena.js": "/static/arena.js?v=lol4",
+        "/static/camera.js": "/static/camera.js?v=lol4",
+        "/static/effects.js": "/static/effects.js?v=lol4",
+        "/static/fighter.js": "/static/fighter.js?v=lol4",
+        "/static/overlay.js": "/static/overlay.js?v=lol4",
+        "/static/scene.js": "/static/scene.js?v=lol4",
+        "/static/world-effects.js": "/static/world-effects.js?v=lol4",
+        "/static/champions/ability-icons.js": "/static/champions/ability-icons.js?v=lol4",
+        "/static/champions/rig.js": "/static/champions/rig.js?v=lol4",
+        "/static/champions/hwei.js": "/static/champions/hwei.js?v=lol4"
       }
     }
   </script>
   <title>环形竞技场 · 单挑对决</title>
-  <link rel="stylesheet" href="/static/style.css?v=lol2">
+  <link rel="stylesheet" href="/static/style.css?v=lol4">
 </head>
 <body>
   <header>
@@ -151,7 +154,7 @@
   <!-- The WebGL URLs bypass unversioned resources cached by the 2D client. -->
   <script type="module" nonce="lolrl-three">
     const notice = document.getElementById("startupNotice");
-    import("/static/app.js?v=lol2").then(() => {
+    import("/static/app.js?v=lol4").then(() => {
       notice.hidden = true;
     }).catch(error => {
       notice.textContent = "竞技场加载失败，请刷新重试。";
