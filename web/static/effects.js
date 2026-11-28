@@ -19,44 +19,53 @@ export function warning(g,shape,charge,{blood,warm,gold},impact=false) {
   const sweet = shape.sweet?.map(ground) ?? (shape.center
     ? circlePoints(shape.center,shape.sweet_radius,96,GROUND_HEIGHT) : poly);
   if(impact) {
-    g.surface(poly,blood,null,.24*charge);
-    g.surface(sweet,warm,null,.19*charge);
-    g.boundary(poly,warm,.76*charge,3);
-    g.boundary(sweet,gold,.60*charge,2.4);
+    g.surface(poly,blood,null,.26*charge,2,0);
+    g.surface(sweet,warm,null,.22*charge,2,0);
+    g.boundary(poly,warm,.80*charge,3.2);
+    g.boundary(sweet,gold,.66*charge,2.6);
     return;
   }
-  g.surface(poly,"#6d243d",null,.25);
-  g.surface(sweet,blood,null,.24+.38*charge);
+  g.surface(poly,"#6d243d",null,.26,2,0);
+  g.surface(sweet,blood,null,.26+.38*charge,2,0);
   g.sweep(poly,charge,warm,shape.center && ground(shape.center));
-  g.boundary(poly,warm,.74,2.4);
-  g.boundary(sweet,gold,.56,1.8);
+  g.boundary(poly,warm,.78,2.6);
+  g.boundary(sweet,gold,.62,2.0);
 }
 
-export function drawTether(g,chain,target,{blood:BLOOD,warm:WARM,gold:GOLD}) {
+export function drawTether(g,chain,target,{blood:BLOOD,warm:WARM,gold:GOLD,pale:PALE}) {
   const t = Math.min(1,Math.max(0,chain.progress ?? (1-chain.left/1.5)));
   const poly = chain.poly.map(point=>add(point,0,0,GROUND_HEIGHT));
-  g.surface(poly,"#6a2846",null,.25+.21*t);
-  g.boundary(poly,"#e2687e",.9,2);
-  const inner = poly.map(p=>at(p,add(chain.anchor,0,0,GROUND_HEIGHT),.035+t*.30));
-  g.boundary(inner,"#ef866e",.38+.34*t,1);
+  g.surface(poly,"#6a2846",null,.26+.22*t,2,0);
+  g.boundary(poly,"#e2687e",.92,2.2);
+  const inner = poly.map(p=>at(p,add(chain.anchor,0,0,GROUND_HEIGHT),.035+t*.32));
+  g.boundary(inner,"#ef866e",.42+.36*t,1.2);
   const mid = at(chain.anchor,target,.5);
-  g.segment(add(chain.anchor,0,0,8),add(mid,0,0,26*(1-t)),BLOOD,.75,3+t);
-  g.segment(add(mid,0,0,26*(1-t)),add(target,0,0,30),WARM,.67+t*.28,3);
+  const a0 = add(chain.anchor,0,0,10), a1 = add(mid,0,0,26*(1-t)+8), a2 = add(target,0,0,34);
+  g.segment(a0,a1,BLOOD,.82,7+t*2);
+  g.segment(a1,a2,WARM,.82+t*.16,6.5+t*2);
+  g.segment(a0,a1,PALE,.62,2.2);
+  g.segment(a1,a2,GOLD,.72,2.2);
   const length = Math.hypot(target[0]-chain.anchor[0],target[1]-chain.anchor[1]);
-  for (let i=0;i<Math.min(25,length/19);i++) {
-    const p = at(chain.anchor,target,(i+.5)*19/length);
-    const offset = 9*(i%2 ? 1 : -1);
-    g.stroke([add(p,-7,0,20),add(p,0,offset,31),add(p,7,0,20),add(p,0,-offset,11)],GOLD,.83,2.9);
+  const links = Math.min(18,Math.floor(length/28));
+  for (let i=1;i<links;i++) {
+    const u = i/links;
+    const p = u<.5 ? at(a0,a1,u*2) : at(a1,a2,(u-.5)*2);
+    g.dot(p,i%2 ? GOLD : WARM,12,.72);
   }
 }
 export function drawMissile(g,m,{blood:BLOOD,warm:WARM,gold:GOLD,pale:PALE}) {
   const [x,y]=m.pos, [dx,dy]=m.dir;
-  const point = (a,b,z=22)=>[x+dx*a-dy*b,y+dy*a+dx*b,z];
-  for(let j=4;j>=0;j--) {
-    g.segment(point(-42*j,0),point(-42*j-55,0),j<2?WARM:BLOOD,.65-j*.115,9-j);
-    if(j<3) g.stroke([point(-42*j-6,14),point(-42*j-17,-14),point(-42*j-33,-14),point(-42*j-28,14)],GOLD,.7-j*.15,1.25);
+  const halfW = Math.min(34,Math.max(18,(m.width ?? 80)*.34));
+  const point = (a,b,z=24)=>[x+dx*a-dy*b,y+dy*a+dx*b,z];
+  for (let j=4;j>=0;j--) {
+    g.segment(point(-42*j,0),point(-42*j-54,0),j<2?WARM:BLOOD,.74-j*.12,11-j*1.2);
+    if (j<3) {
+      g.dot(point(-42*j-24,0),GOLD,11-j*2,.68-j*.15);
+      g.segment(point(-42*j-10,halfW*.55),point(-42*j-32,-halfW*.55),GOLD,.68-j*.16,2.2);
+    }
   }
-  g.surface([point(33,0),point(-12,-20),point(-4,0),point(-12,20)],WARM,PALE,.98,1);
+  g.dot(point(14,0),BLOOD,halfW*1.1,.52);
+  g.surface([point(42,0),point(-14,-halfW),point(-4,0),point(-14,halfW)],WARM,PALE,.98,1.5);
 }
 
 function spark(g,pos,t,color,count,phase=0,speed=115) {
