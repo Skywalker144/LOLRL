@@ -871,7 +871,7 @@ def test_chromium_cast_meshes_match_arena_geometry():
     noop = (Cmd.NOOP,0,0)
     hit = capture_combat(("darius","aatrox"),((-240,0),(160,0)),[((Cmd.Q,160,0),noop,25)])
     miss = capture_combat(("darius","aatrox"),((-240,0),(270,0)),[((Cmd.Q,270,0),noop,25)])
-    sweep = capture_combat(("camille","aatrox"),((-310,0),(170,0)),[((Cmd.W,170,0),noop,30)])
+    sweep = capture_combat(("camille","aatrox"),((-310,0),(170,0)),[((Cmd.W,170,0),noop,38)])
     cage = capture_combat(("camille","aatrox"),((-210,0),(170,0)),[((Cmd.R,170,0),noop,23)])
     fury = capture_combat(("renekton","aatrox"),((-150,0),(170,0)),[
         ((Cmd.R,0,0),noop,10), ((Cmd.Q,170,0),noop,14),
@@ -905,7 +905,7 @@ def test_chromium_cast_meshes_match_arena_geometry():
               mesh_case(miss,"events","darius_q",460,240), mesh_case(sweep,"events","camille_w",650),
               mesh_case(regular,"events","renekton_q",400), mesh_case(fury,"events","renekton_q",480),
               mesh_case(blast,"events","jayce_q",None), mesh_case(cage,"zones","camille_cage",425),
-              mesh_case(field,"zones","jayce_field",285), mesh_case(fury,"zones","renekton_storm",300)]
+              mesh_case(field,"zones","jayce_field",350), mesh_case(fury,"zones","renekton_storm",375)]
     path = "smoke/replays/scale-darius.json"
     replay_file = Path(RUNS)/path
     write_json(replay_file,hit)
@@ -967,7 +967,7 @@ def test_chromium_roster_objects_and_new_projectile_meshes():
     ])
     sphere = capture_combat(("syndra","aatrox"),positions,[((Cmd.Q,30,0),noop,24)])
     blades = capture_combat(("irelia","aatrox"),positions,[
-        ((Cmd.E,-220,-110),noop,2), ((Cmd.E,130,110),noop,22),
+        ((Cmd.E,-220,-110),noop,6), ((Cmd.E,130,110),noop,22),
     ])
     field = capture_combat(("ekko","aatrox"),positions,[((Cmd.W,0,0),noop,24)])
     ring = capture_combat(("talon","aatrox"),positions,[((Cmd.R,440,0),noop,24)])

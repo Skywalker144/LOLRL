@@ -39,7 +39,7 @@
     "radius": 65,
     "pathing_radius": 35,
     "select_radius": 120,
-    "attack_leash": 0,
+    "attack_leash": 300,
     "missile_speed": 0,
     "followup_range": 425
   },
@@ -60,7 +60,7 @@
     "cost": 60,
     "cast": 0.25,
     "range": 1075,
-    "missile_range": 950,
+    "missile_range": 700,
     "radius": 60,
     "inner_radius": 165,
     "speed": 1650,
@@ -82,7 +82,7 @@
   "e": {
     "cooldown": 9,
     "cost": 40,
-    "range": 350,
+    "range": 325,
     "speed": 1400,
     "damage": 50,
     "duration": 3

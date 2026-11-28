@@ -39,7 +39,7 @@
     "radius": 65,
     "pathing_radius": 35.0,
     "select_radius": 100.0,
-    "attack_leash": 0,
+    "attack_leash": 300,
     "missile_speed": 0,
     "followup_range": 0
   },
@@ -82,7 +82,7 @@
   },
   "r": {
     "cooldown": 120,
-    "cast": 0.75,
+    "cast": 0.95,
     "range": 625,
     "duration": 7.5,
     "fraction": 0.25,

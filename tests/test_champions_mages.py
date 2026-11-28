@@ -58,7 +58,7 @@ def test_hwei_book_opens_while_moving_and_cancels_without_cost():
     circle, = objects(lightning, "hwei_qw")
     assert circle["pos"] == pytest.approx((875, 0))
     assert circle["radius"] == 225
-    assert circle["activate"] > .8
+    assert circle["activate"] == pytest.approx(.4333, abs=1/30)
     assert not game.observe(0)[1][Cmd.Q]
     hit, = impacts(steps(game, 33), "hwei_qw")
     assert hit["hit"]
@@ -119,7 +119,7 @@ def test_hwei_ultimate_follows_target_grows_and_detonates_once():
     history = steps(game, 122, first=(Cmd.R, 0, 0))
     whirlpools = [obj for frame in history for obj in objects(frame, "hwei_r")]
     assert whirlpools[0]["radius"] == pytest.approx(150)
-    assert 395 < whirlpools[-1]["radius"] < 400
+    assert 490 < whirlpools[-1]["radius"] < 500
     assert not objects(history[-1], "hwei_r")
     hits = impacts(history, "hwei_r")
     assert [(hit["stage"], hit["hit"]) for hit in hits] == [(1, True), (2, True)]
@@ -131,7 +131,7 @@ def test_hwei_qe_front_deals_initial_burst_before_trail_ticks():
     step(game, first=(Cmd.Q, 0, 0))
     history = steps(game, 42, first=(Cmd.E, 1200, 0), points=(True, False))
     trail = next(objects(frame, "hwei_qe")[0] for frame in history if objects(frame, "hwei_qe"))
-    assert trail["radius"] == 150
+    assert trail["radius"] == 112.5
     assert trail["to"][0] - trail["pos"][0] == pytest.approx(1200)
 
     hp = [frame["players"][1]["hp"] for frame in history]
@@ -142,9 +142,9 @@ def test_hwei_qe_front_deals_initial_burst_before_trail_ticks():
 
 
 @pytest.mark.parametrize(("target", "dodge", "hit"), [
-    ((500, 250), False, True),
-    ((500, 250), True, False),
-    ((720, 344), False, False),
+    ((500, 350), False, True),
+    ((500, 350), True, False),
+    ((720, 394), False, False),
 ])
 def test_hwei_ee_warns_before_biting_and_respects_rectangle_corners(target, dodge, hit):
     game = duel("hwei", 500)
@@ -152,11 +152,11 @@ def test_hwei_ee_warns_before_biting_and_respects_rectangle_corners(target, dodg
     step(game, first=(Cmd.E, 0, 0))
     preparing = steps(game, 12, first=(Cmd.E, 500, 0), points=(True, False))
     warning, = objects(preparing[-1], "hwei_ee")
-    assert warning["activate"] == pytest.approx(.6, abs=1/30)
+    assert warning["activate"] == pytest.approx(.2167, abs=1/30)
     assert warning["dir"] == pytest.approx((1, 0))
-    assert warning["radius"] == 290 and warning["inner_radius"] == 170
+    assert warning["radius"] == 340 and warning["inner_radius"] == 170
     assert warning["shape"] == "rectangle"
-    assert tuple(warning["poly"]) == ((330, -290), (670, -290), (670, 290), (330, 290))
+    assert tuple(warning["poly"]) == ((330, -340), (670, -340), (670, 340), (330, 340))
     assert not impacts(preparing, "hwei_ee")
 
     movement = (Cmd.MOVE, 500, 700) if dodge else NOOP
@@ -219,13 +219,13 @@ def test_syndra_e_sphere_stuns_past_cone_and_ultimate_caps_at_seven():
     assert volley[-1]["players"][0]["passive_cd"] == 0
 
 
-@pytest.mark.parametrize(("enemy", "hit"), [((690, 0), True), ((515, 320), True), ((720, 0), False)])
+@pytest.mark.parametrize(("enemy", "hit"), [((740, 0), True), ((515, 320), True), ((770, 0), False)])
 def test_syndra_e_uses_target_radius_and_exposes_cone(enemy, hit):
     game = duel("syndra", 500)
     game.scenario(((0, 0), enemy), (5000, 5000))
     history = steps(game, 10, first=(Cmd.E, 0, 0))
     cone, = [zone for zone in history[0]["zones"] if zone["kind"] == "syndra_e"]
-    assert cone["radius"] == 650
+    assert cone["radius"] == 700
     assert cone["angle"] == pytest.approx(.9773843811)
     impact, = impacts(history, "syndra_e")
     assert impact["hit"] == hit
@@ -233,7 +233,7 @@ def test_syndra_e_uses_target_radius_and_exposes_cone(enemy, hit):
     assert impact["castZone"]["angle"] == cone["angle"]
 
 
-@pytest.mark.parametrize(("wait", "restore"), [(0, 20), (121, 0)])
+@pytest.mark.parametrize(("wait", "restore"), [(0, 40), (121, 0)])
 def test_syndra_passive_restores_mana_once_on_two_spells_within_window(wait, restore):
     game = duel("syndra", 500, customize=lambda spec: spec["resource"].update(regen=0))
     first = step(game, 20, first=(Cmd.Q, 500, 0), points=(True, False))["players"][0]
@@ -251,7 +251,7 @@ def test_ekko_gear_returns_and_normal_attack_completes_resonance():
     history = steps(game, 68, first=(Cmd.Q, 0, 0))
     zone, = next(objects(frame, "ekko_q") for frame in history if objects(frame, "ekko_q"))
     assert zone["left"] == pytest.approx(1.75)
-    assert zone["radius"] == 165
+    assert zone["radius"] == pytest.approx(160)
     hits = impacts(history, "ekko_q")
     assert [hit["stage"] for hit in hits] == [1, 2]
     assert [hit["amount"] for hit in hits] == [110, 90]
@@ -286,7 +286,7 @@ def test_ekko_w_arms_before_entering_and_e_extends_attack_range():
     assert not game.observe(0)[1][Cmd.ATTACK]
     rolled = step(game, 10, first=(Cmd.E, 700, 0), points=(True, False))
     player = rolled["players"][0]
-    assert player["pos"][0] == pytest.approx(350)
+    assert player["pos"][0] == pytest.approx(325)
     assert player["aa_edge_range"] - player["body"] == 425
     assert game.observe(0)[1][Cmd.ATTACK]
     landed = step(game, 12, first=(Cmd.ATTACK, 0, 0))
@@ -314,4 +314,46 @@ def test_ekko_rewinds_exact_frame_and_heals_damage_taken():
     assert rewound["pos"] == pytest.approx(recorded["players"][0]["pos"])
     assert rewound["untargetable"] == 0
     restored = [event["amount"] for frame in history for event in frame["events"] if event["type"] == "heal"]
-    assert restored == pytest.approx([min(player["hp_max"] - player["hp"], 100 + .2*player["ekko_4s_heal"])], abs=1.5)
+    expected = min(player["hp_max"] - player["hp"], 100 * (1 + 3 * player["ekko_4s_heal"] / player["hp_max"]))
+    assert restored == pytest.approx([expected], abs=1.5)
+
+
+def test_ekko_w_detonates_along_r_rewind_path():
+    game = duel("ekko", 900, origin=-600)
+    # Record 4s trail near x=-600, move+flash right to x=+150, place W at (-300, 0) >375u away, arm W, then R across it.
+    step(game, 20, first=(Cmd.STOP, -600, 0), points=(True, False))
+    step(game, first=(Cmd.FLASH, -200, 0), points=(True, False))
+    step(game, 32, first=(Cmd.MOVE, 150, 0), points=(True, False))
+    step(game, 100, first=(Cmd.W, -300, 0), points=(True, False))
+    assert objects(game.snapshot(), "ekko_w")
+    rewound = steps(game, 18, first=(Cmd.R, 0, 0))
+    assert any(frame["players"][0]["shield_all"] == 100 for frame in rewound)
+    assert not objects(rewound[-1], "ekko_w")
+
+
+def test_syndra_e_knockback_distance_and_no_double_damage():
+    game = duel("syndra", 350)
+    before = step(game, 20, first=(Cmd.Q, 200, 0), points=(True, False))
+    history = steps(game, 25, first=(Cmd.E, 500, 0), points=(True, False))
+    # Even if both wave and sphere touch the enemy, E damage is only dealt once, plus stun from sphere.
+    dmg_taken = before["players"][1]["hp"] - history[-1]["players"][1]["hp"]
+    assert 35 < dmg_taken < 55
+    assert any(f["players"][1]["stun"] > 1.0 for f in history)
+    assert history[-1]["players"][1]["pos"][0] > 700
+
+
+def test_hwei_qw_isolated_ee_slow_decay_and_ww_instant_shield():
+    qw_low = duel("hwei", 600)
+    qw_low.scenario(((0, 0), (600, 0)), (5000, 200))
+    step(qw_low, first=(Cmd.Q, 0, 0))
+    res_low = steps(qw_low, 36, first=(Cmd.W, 600, 0), points=(True, False))
+    hit, = impacts(res_low, "hwei_qw")
+    assert hit["hit"]
+    dmg_low = 200 - res_low[-1]["players"][1]["hp"]
+    assert dmg_low > 170
+
+    # Hwei WW grants initial 50 shield on cast start (before 0.3s cast ends).
+    ww_game = duel("hwei", 600)
+    step(ww_game, first=(Cmd.W, 0, 0))
+    started = step(ww_game, first=(Cmd.W, 0, 0), points=(True, False))
+    assert started["players"][0]["shield_all"] == pytest.approx(50)

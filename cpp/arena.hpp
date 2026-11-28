@@ -23,6 +23,10 @@ enum Metric {
     QE, QFLASH, E_EARLY, E_LATE, E_DEFENSE, E_OTHER, W_CAST, W_HIT, W_PULL, W_ESCAPE,
     R_CAST, R_TIME, R_HP, FLASH_OFFENSE, FLASH_DEFENSE, AA_HIT, PASSIVE_HIT, METRICS
 };
+enum SeatMetric {
+    SEAT_AA_HIT, SEAT_PASSIVE_HIT, SEAT_Q_CAST, SEAT_W_CAST, SEAT_R_CAST,
+    SEAT_KILL, SEAT_COMPLETE, SEAT_METRICS
+};
 struct Vec {
     double x = 0, y = 0;
     Vec operator+(Vec b) const { return {x + b.x, y + b.y}; }
@@ -54,7 +58,7 @@ struct Config {
     std::array<Ability,16> abilities{};
     double radius, spawn_min, spawn_max, hz, limit, tail_seconds;
     int decision_ticks, delay_ticks;
-    double hp, hp5, ad, armor, mr, as, windup, speed, aa_range, body, pathing, select, aa_leash;
+    double hp, hp5, ad, armor, mr, as, as_ratio, windup, speed, aa_range, body, pathing, select, aa_leash;
     double p_range, p_cd, p_damage, p_heal, p_reduce, p_sweet;
     double p_ad, p_fraction, p_duration, p_mana, p_speed;
     double q_cast, q_window, q_recast, q_cd, q_damage, q_ad, q_ramp, q_sweet, q_air;
@@ -99,7 +103,7 @@ struct Projectile {
     Vec pos{}, dir{}, from{}, to{};
     double left = 0, speed = 0, radius = 0, damage = 0, magic = 0;
     bool returning = false, accelerated = false, hit = false, tracking = false, sunders = false;
-    double activate = 0, expires = 0;
+    double activate = 0, expires = 0, origin_t = 0;
 };
 constexpr int projectile_slots = 8;
 enum class ZoneKind { None, AatroxTether, DariusQ, CamilleW, CamilleCage, CamilleHook, JayceGate, JayceField, RenektonStorm,
@@ -181,6 +185,7 @@ struct Fighter {
     double fear = 0, root = 0, channel = 0, stealth = 0, reveal_end = 0;
     double mark_end = 0, mark_damage = 0, damage_taken = 0, echo_heal = 0;
     double recast_r = 0, extra_tick = 0, extra_end = 0, extra_damage = 0;
+    double aa_self_lock = 0, q2_lock = 0, e_hit_t = -1;
     MarkKind mark_kind = MarkKind::None;
     int hwei_book = 0, cast_variant = 0, q_hits = 0;
     std::array<double,8> wall_ready{};
@@ -199,6 +204,7 @@ struct Clock {
     double score = .5, dist_sum = 0, tail_sum = 0;
 };
 using Stats = std::array<double,METRICS>;
+using SeatStats = std::array<std::array<double,SEAT_KILL>,2>;
 
 constexpr std::array<const char*,9> globals = {
     "distance", "bearing_sin", "bearing_cos", "center_x", "center_y", "boundary", "time_left",
@@ -268,10 +274,16 @@ public:
     Frame current{};
     Clock clock{};
     Stats stats{};
+    SeatStats seat_stats{};
+    bool seat_stats_complete = true;
     std::vector<Frame> history;
     std::vector<double> distances;
     std::array<std::array<TrailPoint,rewind_ticks+1>,2> recent_trail{};
 private:
+    void count_combat(int seat, int metric, SeatMetric seat_metric) {
+        ++stats[metric];
+        ++seat_stats[seat][seat_metric];
+    }
     std::array<const Config*,2> seats;
     std::unique_ptr<Visuals> visual;
     double random();

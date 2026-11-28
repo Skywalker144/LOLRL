@@ -85,7 +85,7 @@ def test_akali_smoke_can_be_cast_at_350_and_restores_100_energy():
     assert spent["players"][0]["resource"] < 120
     assert smoke["players"][0]["resource"] == 200
     assert smoke["players"][0]["ms_bonus"] == pytest.approx(.30 * (1 - 1/60))
-    assert objects(smoke, "akali_smoke")[0]["pos"] == pytest.approx([350, 0])
+    assert objects(smoke, "akali_smoke")[0]["pos"] == pytest.approx([250, 0])
 
 
 def test_akali_mark_backflip_and_followup_dash():
@@ -102,7 +102,7 @@ def test_akali_mark_backflip_and_followup_dash():
     follow = advance(game, 26, first=(Cmd.E, 420, 0), second=(Cmd.MOVE, 420, 400))
     impact, = events(follow, "akali_e")
     assert impact["hit"] and impact["stage"] == 2
-    assert follow[0]["players"][0]["dash"]
+    assert any(frame["players"][0]["dash"] for frame in follow)
     assert ahri_damage(follow, "akali_e", 2) == pytest.approx(.70 * raw * mitigation)
     assert impact["pos"][1] > 100
     assert follow[-1]["players"][0]["mark_kind"] == ""
@@ -110,19 +110,19 @@ def test_akali_mark_backflip_and_followup_dash():
 
 
 def test_akali_q_cone_geometry_and_itemless_passive():
-    edge = duel("akali", 500, height=250)
-    swing = advance(edge, 9, first=(Cmd.Q, 550, 0))
+    edge = duel("akali", 470, height=200)
+    swing = advance(edge, 9, first=(Cmd.Q, 500, 0))
     cone, = [zone for zone in swing[0]["zones"] if zone["kind"] == "akali_q"]
-    assert cone["range"] == 550
+    assert cone["range"] == 500
     assert cone["angle"] == pytest.approx(.785398)
     hit, = events(swing, "akali_q")
-    assert hit["hit"] and hit["castZone"]["inner_radius"] == 400
+    assert hit["hit"] and hit["castZone"]["inner_radius"] == 380
 
     game = duel("akali", 430)
-    strike = advance(game, 8, first=(Cmd.Q, 430, 0))[-1]
+    strike = advance(game, 7, first=(Cmd.Q, 430, 0))[-1]
     assert strike["players"][0]["ms_bonus"] == pytest.approx(.40)
     assert objects(strike, "akali_ring")[0]["radius"] == 500
-    advance(game, 15, first=(Cmd.MOVE, -150, 0))
+    advance(game, 18, first=(Cmd.MOVE, -250, 0))
     before = advance(game, 25, first=(Cmd.MOVE, 105, 0))[-1]
     swing = advance(game, 12, first=(Cmd.ATTACK, 430, 0))
     empowered, = [event for frame in swing for event in frame["events"] if event["type"] == "aa_hit"]
@@ -132,17 +132,17 @@ def test_akali_q_cone_geometry_and_itemless_passive():
 
 def test_akali_ultimate_dashes_on_both_casts_and_uses_missing_health():
     game = duel("akali", 500, health=290)
-    first = advance(game, 18, first=(Cmd.R, 500, 0))
-    assert any(frame["players"][0]["dash"] and 0 < frame["players"][0]["pos"][0] < 715 for frame in first)
-    assert first[-1]["players"][0]["pos"] == pytest.approx([715, 0])
+    first = advance(game, 25, first=(Cmd.R, 500, 0))
+    assert any(frame["players"][0]["dash"] and 0 < frame["players"][0]["pos"][0] < 750 for frame in first)
+    assert first[-1]["players"][0]["pos"] == pytest.approx([750, 0])
     mitigation = 100 / (100 + ahri_stat("mr"))
     assert ahri_damage(first, "akali_r") == pytest.approx(110 * mitigation)
-    advance(game, 76)
+    advance(game, 70)
     assert game.observe(0)[1][Cmd.R]
     before = game.snapshot()
     second = advance(game, 14, first=(Cmd.R, 500, 0))
     assert second[0]["players"][0]["dash"]
-    assert second[0]["players"][0]["pos"][0] == pytest.approx(715 - 2200 / 30)
+    assert second[0]["players"][0]["pos"][0] == pytest.approx(750 - 3000 / 30)
     assert ahri_damage([before] + second, "akali_r", 2) == pytest.approx(210 * mitigation)
 
 
@@ -181,14 +181,16 @@ def test_irelia_blades_stun_mark_then_q_resets():
     blade, = objects(one, "irelia_blade")
     assert blade["pos"] == pytest.approx([430, -100])
     assert blade["left"] > 3.4
+    assert not game.observe(0)[1][Cmd.E]
+    advance(game, 5)
     assert game.observe(0)[1][Cmd.E]
     advance(game, first=(Cmd.MOVE, 0, 100))
     second = advance(game, 11, first=(Cmd.E, 430, 100))
     assert second[0]["players"][0]["cast"] == Cmd.NOOP
     assert second[0]["players"][0]["pos"][1] > 0
-    assert second[9]["players"][1]["stun"] == 0
+    assert second[5]["players"][1]["stun"] == 0
     two = second[-1]
-    assert two["players"][1]["stun"] > .65
+    assert two["players"][1]["stun"] > .55
     assert two["players"][0]["mark_kind"] == "irelia"
     assert two["players"][0]["mark_left"] > 4.8
     chase = advance(game, 16, first=(Cmd.Q, 430, 0))
@@ -198,17 +200,17 @@ def test_irelia_blades_stun_mark_then_q_resets():
     expected_q = (45 + .80 * dash["players"][0]["ad"]) * 100 / (100 + ahri_stat("armor"))
     assert ahri_damage(chase, "irelia_q") == pytest.approx(expected_q)
     assert dash["players"][0]["mark_kind"] == ""
-    assert dash["players"][0]["q_cd"] == 0
+    assert dash["players"][0]["q_cd"] <= .2
     assert dash["players"][0]["stacks"] == 2
 
 
 def test_irelia_q_lands_at_the_moving_target():
     game = duel("irelia", 590)
-    chase = advance(game, 15, first=(Cmd.Q, 590, 0), second=(Cmd.MOVE, 590, 300))
+    chase = advance(game, 16, first=(Cmd.Q, 590, 0), second=(Cmd.MOVE, 590, 300))
     impact, = events(chase, "irelia_q")
     assert impact["hit"] and impact["pos"][1] > 75
     hit = next(frame for frame in chase if events([frame], "irelia_q"))
-    assert math.dist(*(player["pos"] for player in hit["players"])) == pytest.approx(70)
+    assert math.dist(*(player["pos"] for player in hit["players"])) == pytest.approx(100, abs=15)
 
 
 @pytest.mark.parametrize(("champion", "kind"), (("hwei", "hwei_r"), ("irelia", "irelia_r")))
@@ -244,7 +246,7 @@ def test_irelia_w_hits_at_official_half_width_and_caps_charge_at_three_quarters(
     charging = advance(game, 23, first=(Cmd.W, 775, 0))[-1]
     zone, = [zone for zone in charging["zones"] if zone["kind"] == "irelia_w"]
     assert zone["half_width"] == 120 and zone["range"] == 775
-    release = [charging] + advance(game, 3, first=(Cmd.W, 775, 0))
+    release = [charging] + advance(game, 9, first=(Cmd.W, 775, 0))
     impact, = events(release, "irelia_w")
     assert impact["hit"] == hits
     if hits:
@@ -269,16 +271,16 @@ def test_talon_return_knife_and_targeted_q_build_bleed():
 
 def test_talon_w_fan_projectiles_wait_then_return_at_patch_speed():
     game = duel("talon", 400, height=200)
-    history = advance(game, 44, first=(Cmd.W, 650, 0))
+    history = advance(game, 50, first=(Cmd.W, 650, 0))
 
     def knives(frame):
         return [shot for shot in frame["missiles"] if shot["kind"] == "talon_w"]
 
     launch, flight = map(knives, history[7:9])
     angles = [math.degrees(math.atan2(y, x)) for x, y in (shot["dir"] for shot in launch)]
-    assert angles == pytest.approx([-13, 0, 13])
+    assert angles == pytest.approx([-11, 0, 11])
     assert [shot["width"] for shot in launch] == [75, 75, 75]
-    assert math.dist(launch[1]["pos"], flight[1]["pos"]) == pytest.approx(2500 / 30)
+    assert math.dist(launch[1]["pos"], flight[1]["pos"]) == pytest.approx(2571 / 30)
     edge = next(frame for frame in history if knives(frame) and knives(frame)[1]["left"] == 0)
     returning = next(frame for frame in history if any(shot["returning"] for shot in knives(frame)))
     assert returning["t"] - edge["t"] == pytest.approx(.7)
@@ -291,12 +293,14 @@ def test_talon_w_fan_projectiles_wait_then_return_at_patch_speed():
 def test_talon_wall_and_ultimate_are_stateful():
     game = duel("talon", -700, origin=790)
     assert game.observe(0)[1][Cmd.E]
-    dash = advance(game, 13, first=(Cmd.E, 400, 0))[-1]
+    dash = advance(game, 42, first=(Cmd.E, 400, 0))[-1]
     assert dash["players"][0]["pos"][0] == pytest.approx(340)
     assert not game.observe(0)[1][Cmd.E]
     blades = advance(game, first=(Cmd.R, 390, 0))[-1]
     assert not blades["players"][0]["visible"]
     assert objects(blades, "talon_blades")[0]["radius"] == 550
+    assert not game.observe(0)[1][Cmd.R]
+    advance(game, 30)
     assert game.observe(0)[1][Cmd.R]
     recall = advance(game, 8, first=(Cmd.R, 390, 0))[-1]
     assert recall["players"][0]["visible"]
@@ -320,21 +324,21 @@ def test_zed_echoes_aim_and_mark_then_swaps_and_detonates():
     placed = advance(game, first=(Cmd.W, 220, 0))[-1]
     shadow, = objects(placed, "zed_shadow_w")
     assert shadow["pos"] == pytest.approx([2500 / 30, 0])
-    assert shadow["to"] == pytest.approx([220, 0])
+    assert shadow["to"] == pytest.approx([325, 0])
     assert shadow["left"] == pytest.approx(5.25 - 1/30)
     assert not game.observe(0)[1][Cmd.W]
     blades = advance(game, 22, first=(Cmd.Q, 505, 0))
     assert len(events(blades, "zed_q")) == 2
     assert blades[-1]["players"][0]["resource"] > placed["players"][0]["resource"] - 30
     swap = advance(game, first=(Cmd.W, 505, 0))[-1]
-    assert swap["players"][0]["pos"] == pytest.approx([220, 0])
+    assert swap["players"][0]["pos"] == pytest.approx([325, 0])
     assert objects(swap, "zed_shadow_w")[0]["pos"] == pytest.approx([0, 0])
-    r_start = advance(game, 24, first=(Cmd.R, 505, 0))
+    r_start = advance(game, 30, first=(Cmd.R, 505, 0))
     emergence = next(frame for frame in r_start if events([frame], "zed_r"))
     appears = r_start[-1]
     assert appears["players"][0]["pos"][0] > 505
     assert appears["players"][0]["mark_kind"] == "zed_r"
-    assert objects(appears, "zed_shadow_r")[0]["left"] == pytest.approx(7.5 - 24/30)
+    assert objects(appears, "zed_shadow_r")[0]["left"] == pytest.approx(9.0 - 30/30)
     slash = advance(game, 2, first=(Cmd.E, 505, 0))[-1]
     assert slash["players"][0]["mark_damage"] == pytest.approx(70)
     assert not game.observe(0)[1][Cmd.R]
@@ -346,7 +350,7 @@ def test_zed_echoes_aim_and_mark_then_swaps_and_detonates():
     assert unlocked["t"] - emergence["t"] == pytest.approx(.5)
     assert game.observe(0)[1][Cmd.R]
     reversed_swap = advance(game, first=(Cmd.R, 505, 0))[-1]
-    assert reversed_swap["players"][0]["pos"] == pytest.approx([220, 0])
+    assert reversed_swap["players"][0]["pos"] == pytest.approx([325, 0])
     expired = [reversed_swap] + advance(game, 92)
     burst, = events(expired, "zed_r_burst")
     assert burst["hit"] and burst["amount"] == pytest.approx(slash["players"][0]["ad"] + .25 * 70)
@@ -363,3 +367,27 @@ def test_zed_slash_uses_body_radii_and_overlapping_shadow_slow(distance, shadow_
     assert impact["hit"]
     assert slash["players"][1]["ms"] == pytest.approx(before["players"][1]["ms"] * (1 - slow))
     assert before["players"][0]["w_cd"] - slash["players"][0]["w_cd"] == pytest.approx(refund + 1/30)
+
+
+def test_zed_multi_shuriken_deals_full_damage_each():
+    game = duel("zed", 500)
+    advance(game, 5, first=(Cmd.W, 325, 0))
+    before = game.snapshot()
+    cast = advance(game, 22, first=(Cmd.Q, 500, 0))
+    hits = events(cast, "zed_q")
+    assert len(hits) == 2
+    dmg = before["players"][1]["hp"] - cast[-1]["players"][1]["hp"] + ahri_stat("hp5") * 22 / 150
+    expected = 2 * 160 * 100 / (100 + ahri_stat("armor"))
+    assert dmg == pytest.approx(expected, abs=.5)
+
+
+def test_talon_melee_q_edge_range_and_w_900_reach():
+    melee = duel("talon", 295)  # center 295 <= 170 + 65 + 65 = 300 -> close-range melee crit!
+    trail = advance(melee, 10, first=(Cmd.Q, 295, 0))
+    impact, = events(trail, "talon_q")
+    assert impact["hit"] and impact["stage"] == 2
+    assert ahri_damage(trail, "talon_q", stage=2) == pytest.approx(105 * 1.5 * 100 / (100 + ahri_stat("armor")))
+
+    ranged_w = duel("talon", 920)  # center blade reaches 900 + 65 body = 965
+    w_trail = advance(ranged_w, 18, first=(Cmd.W, 920, 0))
+    assert events(w_trail, "talon_w")

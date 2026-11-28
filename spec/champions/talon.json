@@ -39,7 +39,7 @@
     "radius": 65,
     "pathing_radius": 35.0,
     "select_radius": 120.0,
-    "attack_leash": 0,
+    "attack_leash": 300,
     "missile_speed": 0,
     "followup_range": 0
   },
@@ -58,7 +58,7 @@
     "cost": 40,
     "range": 575,
     "inner_radius": 170,
-    "speed": 2200,
+    "speed": 1400,
     "damage": 105,
     "bonus_ad": 1
   },
@@ -66,11 +66,11 @@
     "cooldown": 9,
     "cast": 0.25,
     "cost": 50,
-    "range": 650,
+    "range": 900,
     "radius": 75,
-    "speed": 2500,
+    "speed": 2571,
     "damage": 50,
-    "angle": 0.4537856055185257,
+    "angle": 0.3839724354,
     "bonus_ad": 0.4,
     "return_damage": 60,
     "return_bonus_ad": 0.9,
@@ -78,7 +78,7 @@
     "delay": 0.7
   },
   "e": {
-    "cooldown": 0.5,
+    "cooldown": 2.0,
     "range": 450,
     "speed": 1400,
     "duration": 12
@@ -105,7 +105,7 @@
     "data_dragon": "https://ddragon.leagueoflegends.com/cdn/16.23.1/data/en_US/champion/Talon.json",
     "client_record": "https://raw.communitydragon.org/16.23/game/data/characters/talon/talon.bin.json",
     "arena_adaptations": [
-      "Assassin’s Path uses eight circular-wall sectors with independent repeat lockouts.",
+      "Assassin\u2019s Path uses eight circular-wall sectors with independent repeat lockouts.",
       "Bleed damage is simulated over four physical ticks. Each Rake pass grants at most one wound."
     ]
   }

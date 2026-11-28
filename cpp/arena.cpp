@@ -29,6 +29,11 @@ bool locked(const Fighter& p, double t) {
 enum Boost { Plain, HeavyStrike, FuryStrike, ChargedFuryStrike, BladeFirst, BladeSecond, BladeTrue, HammerHit, CannonSunder, AkaliStrike };
 enum DashSkill { OrdinaryDash, Hook, WallJump, FirstSlice, SecondSlice, FurySlice, HammerLeap,
     SpiritRush, TargetedDash, AkaliUltimateDash };
+bool uncancellable_windup(const Fighter& p) {
+    return p.aa_boost == HeavyStrike || p.aa_boost == FuryStrike || p.aa_boost == ChargedFuryStrike
+        || p.aa_boost == BladeFirst || p.aa_boost == BladeSecond || p.aa_boost == BladeTrue
+        || p.aa_boost == AkaliStrike;
+}
 bool new_kit(const Config& c) { return c.champion != ChampionId::Aatrox; }
 bool mage_kit(ChampionId id) { return id == ChampionId::Hwei || id == ChampionId::Syndra || id == ChampionId::Ekko; }
 bool assassin_kit(ChampionId id) {
@@ -36,7 +41,9 @@ bool assassin_kit(ChampionId id) {
 }
 bool mobile_cast(const Config& c, const Fighter& p) {
     return (c.champion == ChampionId::Darius && p.cast == Q) ||
-        (c.champion == ChampionId::Camille && p.cast == W) || (c.champion == ChampionId::Syndra && p.cast == Q);
+        (c.champion == ChampionId::Renekton && p.cast == Q) ||
+        (c.champion == ChampionId::Camille && p.cast == W) ||
+        (c.champion == ChampionId::Syndra && p.cast == Q);
 }
 bool in_cone(Vec delta, Vec direction, const Ability& spell, double enemy_body) {
     double distance = delta.norm();
@@ -149,6 +156,8 @@ void Game::scenario(std::array<Vec,2> positions, std::array<double,2> hp) {
     clock.rng = rng;
     current = {};
     stats = {};
+    seat_stats = {};
+    seat_stats_complete = true;
     if (visual) {
         visual->events.clear();
         visual->swings = {};
@@ -185,8 +194,8 @@ double Game::body(int i, const Fighter& p, double t) const {
 double Game::attack_speed(int i, const Fighter& p, double t) const {
     const auto& kit = config(i);
     if (kit.champion == ChampionId::Jayce && !p.form && p.w_charges && p.boost_end > t) return 2.5;
-    if (kit.champion == ChampionId::Camille && p.boost_end > t) return kit.as*1.40;
-    if (kit.champion == ChampionId::Irelia && p.stacks_end > t) return kit.as*(1+kit.p_fraction*p.stacks);
+    if (kit.champion == ChampionId::Camille && p.boost_end > t) return kit.as+.40*kit.as_ratio;
+    if (kit.champion == ChampionId::Irelia && p.stacks_end > t) return kit.as+kit.as_ratio*kit.p_fraction*p.stacks;
     return kit.as;
 }
 double Game::ms_bonus(int i, const Fighter& p, double t) const {
@@ -267,7 +276,7 @@ void Game::conceal(int seat, double t) {
     auto& p = current.p[seat];
     if (config(seat).champion != ChampionId::Akali) return;
     const auto* smoke = find_object(seat,ObjectKind::AkaliSmoke,t);
-    p.stealth = smoke && (p.pos-smoke->pos).norm2() <= smoke->radius*smoke->radius ? smoke->end : 0.;
+    p.stealth = !p.dash && smoke && (p.pos-smoke->pos).norm2() <= smoke->radius*smoke->radius ? smoke->end : 0.;
 }
 
 void Game::mask(int i, const Fighter& other, bool* out, double enemy_time) const {
@@ -279,6 +288,10 @@ void Game::mask(int i, const Fighter& other, bool* out, double enemy_time) const
     if (clock.done) return;
     if (p.channel > t) { out[W] = kit.champion == ChampionId::Irelia; return; }
     if (locked(p,t)) return;
+    if (p.aa_self_lock > t) {
+        out[R] = kit.champion == ChampionId::Renekton && ready(p.r_ready,t);
+        return;
+    }
     if (p.aa_windup > t && (p.aa_boost == FuryStrike || p.aa_boost == ChargedFuryStrike)) return;
     const auto& live_enemy = current.p[1-i];
     ChampionId opposing_kit = config(1-i).champion;
@@ -307,7 +320,7 @@ void Game::mask(int i, const Fighter& other, bool* out, double enemy_time) const
         const std::array<double,4> cooldowns{p.q_ready,p.w_ready,p.e_ready,p.r_ready};
         for (int cmd = Q; cmd <= R; ++cmd) {
             const auto& spell = ability(i,p,cmd);
-            bool recast = (cmd == Q && kit.champion == ChampionId::Camille && p.q_stage && p.q_window > t)
+            bool recast = (cmd == Q && kit.champion == ChampionId::Camille && p.q_stage && ready(p.q2_lock,t) && p.q_window > t)
                 || (cmd == E && p.e_window > t && !p.dash)
                 || (cmd == R && p.r_charges && ready(p.r_next,t) && p.r_end > t);
             bool uses_mana = kit.resource_type == Resource::Mana && !(cmd == R && p.r_charges) &&
@@ -320,12 +333,12 @@ void Game::mask(int i, const Fighter& other, bool* out, double enemy_time) const
         if (kit.champion == ChampionId::Darius || kit.champion == ChampionId::Camille)
             out[R] &= targetable && delta <= kit.abilities[3].range*kit.abilities[3].range;
         if (kit.champion == ChampionId::Jayce && p.form) {
-            double q_range = ability(i,p,Q).range, e_range = ability(i,p,E).range+body(1-i,other,enemy_time);
+            double q_range = ability(i,p,Q).range, e_range = ability(i,p,E).range+body(i,p,t)+body(1-i,other,enemy_time);
             out[Q] &= targetable && delta <= q_range*q_range;
             out[E] &= targetable && delta <= e_range*e_range;
         }
         if (rooted) {
-            if (kit.champion == ChampionId::Renekton || kit.champion == ChampionId::Camille) out[E] = false;
+            if (kit.champion == ChampionId::Renekton || (kit.champion == ChampionId::Camille && p.e_window > t)) out[E] = false;
             if (kit.champion == ChampionId::Camille || kit.champion == ChampionId::Ahri) out[R] = false;
             if (kit.champion == ChampionId::Jayce && p.form) out[Q] = false;
         }
@@ -390,12 +403,13 @@ void Game::start_attack(int i, double t) {
     p.aa_empowered = new_kit(kit) ? p.aa_boost || (kit.champion == ChampionId::Jayce && !p.form && p.w_charges)
                                 : ready(p.p_ready,t);
     bool fury = p.aa_boost == FuryStrike || p.aa_boost == ChargedFuryStrike;
-    p.aa_windup = t+(fury ? kit.abilities[1].cast : kit.windup/rate);
+    bool blink_strike = kit.champion == ChampionId::Ekko && p.aa_boost != Plain;
+    p.aa_windup = t+(fury ? kit.abilities[1].cast : blink_strike ? .25 : kit.windup/rate);
     p.aa_ready = std::max(p.aa_windup,t+1/rate);
     if (fury) {
         p.cast = W; p.cast_start = t; p.cast_end = p.aa_windup;
     }
-    if (kit.champion == ChampionId::Akali) p.reveal_end = t+.9;
+    if (kit.champion == ChampionId::Akali) p.reveal_end = t+1.;
     p.face = (current.p[1-i].pos-p.pos).unit();
 }
 void Game::cast(int i, const Action& a, double t, const Mask& legal) {
@@ -409,7 +423,8 @@ void Game::cast(int i, const Action& a, double t, const Mask& legal) {
     if (a.cmd >= STOP && !legal[MOVE]) return;
     bool changes_book = c.champion == ChampionId::Hwei
         && (p.hwei_book == 0 ? a.cmd >= Q && a.cmd <= E : a.cmd == R);
-    if (a.cmd != ATTACK && a.cmd != CHASE && a.cmd != ATTACK_MOVE && !changes_book && p.aa_windup > 0) {
+    if (a.cmd != ATTACK && a.cmd != CHASE && a.cmd != ATTACK_MOVE && !changes_book
+        && p.aa_windup > 0 && !uncancellable_windup(p)) {
         p.aa_windup = 0;
         p.aa_ready = t;
     }
@@ -462,17 +477,17 @@ void Game::cast(int i, const Action& a, double t, const Mask& legal) {
             p.cast_end = t+c.q_cast;
             p.q_next = t+c.q_recast;
             p.q_window = t+c.q_window;
-            ++stats[Q1_CAST+p.q_stage];
+            count_combat(i,Q1_CAST+p.q_stage,SEAT_Q_CAST);
         } else if (a.cmd == W) {
             p.motion = NOOP;
             p.face = a.dir;
             p.cast_end = t+c.w_cast;
             p.w_ready = t+c.w_cd;
-            ++stats[W_CAST];
+            count_combat(i,W_CAST,SEAT_W_CAST);
         } else {
             p.cast_end = t+c.r_cast;
             p.r_ready = t+c.r_cd;
-            ++stats[R_CAST];
+            count_combat(i,R_CAST,SEAT_R_CAST);
             stats[R_TIME] += t;
             stats[R_HP] += p.hp/c.hp;
         }
@@ -518,10 +533,10 @@ void Game::cast_kit(int i, const Action& a, double t) {
     bool free = second_q || (second_e && id == ChampionId::Camille) || next_r;
     if (kit.resource_type == Resource::Mana && !free) p.resource = std::max(0.,p.resource-spell.cost);
     if (!(second_q || second_e || next_r)) *cooldown[a.cmd-Q] = t+spell.cooldown;
-    if (a.cmd == Q) ++stats[Q1_CAST+(second_q ? 1 : 0)];
-    if (a.cmd == W) ++stats[W_CAST];
+    if (a.cmd == Q) count_combat(i,Q1_CAST+(second_q ? 1 : 0),SEAT_Q_CAST);
+    if (a.cmd == W) count_combat(i,W_CAST,SEAT_W_CAST);
     if (a.cmd == R) {
-        ++stats[R_CAST]; stats[R_TIME] += t; stats[R_HP] += p.hp/hp_max(i,p,t);
+        count_combat(i,R_CAST,SEAT_R_CAST); stats[R_TIME] += t; stats[R_HP] += p.hp/hp_max(i,p,t);
     }
     p.cast_dir = a.dir;
     if (id == ChampionId::Jayce && a.cmd == R) {
@@ -529,23 +544,19 @@ void Game::cast_kit(int i, const Action& a, double t) {
         p.form = 1-p.form;
         p.speed_start = t; p.speed_end = t+spell.duration; p.speed_bonus = spell.damage/kit.speed; p.speed_decay = false;
         p.aa_boost = p.form ? HammerHit : CannonSunder;
-        p.aa_boost_end = t+8;
+        p.aa_boost_end = t+999.;
         emit({Effect::FormChange,i,p.pos,p.pos,0,0,0,p.form,true,false,0,p.form ? "hammer" : "cannon"});
         return;
     }
     if ((id == ChampionId::Darius && a.cmd == W) || (id == ChampionId::Renekton && a.cmd == W)
         || (id == ChampionId::Camille && a.cmd == Q)) {
         if (id == ChampionId::Darius) p.aa_boost = HeavyStrike;
-        if (id == ChampionId::Renekton) {
-            bool full = fury_ready(kit,p);
-            p.aa_boost = full ? ChargedFuryStrike : FuryStrike;
-            if (full) p.resource -= 50;
-        }
+        if (id == ChampionId::Renekton) p.aa_boost = FuryStrike;
         if (id == ChampionId::Camille) {
             p.aa_boost = !second_q ? BladeFirst : ready(p.q_next,t) ? BladeTrue : BladeSecond;
-            if (second_q) { p.q_stage = 0; p.q_window = p.q_next = 0; }
+            if (second_q) { p.q_stage = 0; p.q_window = p.q_next = p.q2_lock = 0; }
         }
-        p.aa_boost_end = t+4;
+        p.aa_boost_end = t+(id == ChampionId::Renekton ? 7. : 4.);
         p.aa_ready = t;
         return;
     }
@@ -554,16 +565,16 @@ void Game::cast_kit(int i, const Action& a, double t) {
         if (full) p.resource -= 50;
         p.e_window = 0;
         int skill = full ? FurySlice : second_e ? SecondSlice : FirstSlice;
-        double distance = std::clamp(a.distance,spell.range*.5,spell.range);
-        apply_dash(i,p.pos+a.dir*distance,spell.speed,skill,t);
+        apply_dash(i,p.pos+a.dir*spell.range,760.+ms(i,p,t),skill,t);
         return;
     }
     if (id == ChampionId::Camille && a.cmd == E) {
         if (second_e) {
             p.wall_hang = p.e_window = 0;
             Vec target = enemy.pos-p.pos;
-            double distance = target.dot(a.dir) > .88*target.norm() ? spell.range : spell.range/2;
-            apply_dash(i,p.pos+a.dir*distance,spell.speed,WallJump,t);
+            bool toward = target.norm2() <= 1400.*1400. && target.dot(a.dir) > .707*target.norm();
+            double distance = toward ? spell.range : spell.range/2;
+            apply_dash(i,p.pos+a.dir*distance,1050.+ms(i,p,t),WallJump,t);
         } else {
             // Positive root of |pos + k*dir|² = R². Use the wall, not the center limit.
             double along = p.pos.dot(a.dir);
@@ -604,11 +615,13 @@ void Game::cast_kit(int i, const Action& a, double t) {
         emit({Effect::SkillImpact,i,p.dash_goal,p.pos,0,0,0,3-p.r_charges,true,false,0,"ahri_r_dash"});
         return;
     }
+    if (id == ChampionId::Renekton && a.cmd == R) p.aa_self_lock = 0;
     p.cast = a.cmd;
     p.cast_start = t; p.cast_end = t+spell.cast;
     p.cast_empowered = id == ChampionId::Renekton && a.cmd == Q && fury_ready(kit,p);
     if (p.cast_empowered) p.resource -= 50;
     if (id == ChampionId::Camille && a.cmd == R) p.untargetable = p.cast_end;
+    if (id == ChampionId::Jayce && p.form && a.cmd == E) current.p[1-i].root = std::max(current.p[1-i].root,p.cast_end);
     if (!mobile_cast(kit,p) && spell.cast > 0) p.motion = NOOP;
     if (a.cmd == Q || a.cmd == E) p.face = a.dir;
 }
@@ -656,7 +669,7 @@ struct Game::Combat {
         double armor = (enemy.armor+resist)*(1-(b.shred_end > t ? b.shred_armor : 0));
         double mr = (enemy.mr+resist)*(1-(b.shred_end > t ? b.shred_mr : 0));
         armor *= 1-kit.armor_penetration;
-        double raw_damage = physical+magic+pure;
+        double raw_damage = physical+magic;
         if (b.channel > t) { physical *= .50; magic *= .75; }
         impacts[count++] = {i,physical*mit(armor),magic*mit(mr),pure,healing,drain,raw_damage,shatter,attack,passive};
         if (kit.resource_type == Resource::Fury) p.last_combat = t;
@@ -688,20 +701,19 @@ struct Game::Combat {
             game.emit({Effect::Bloodrage,i,p.pos,p.pos,0,0,0,5,true,false,5});
         }
     }
-    void spirit(int i) {
-        auto& p = game.current.p[i];
-        if (++p.stacks == 9) { p.stacks = 0; heal[i] += game.config(i).p_damage; }
-    }
+    void spirit(int) {}
     void resolve_damage() {
         for (int k = 0; k < count; ++k) {
             auto h = impacts[k];
             auto& p = game.current.p[h.seat];
             auto& b = game.current.p[1-h.seat];
             const auto& c = game.config(h.seat);
-            if (game.config(1-h.seat).champion == ChampionId::Camille) {
+            bool camille_ward = game.config(1-h.seat).champion == ChampionId::Camille;
+            if (camille_ward) {
                 b.incoming_physical += h.physical;
                 b.incoming_magic += h.magic;
             }
+            bool had_ward = b.shield_phys+b.shield_magic > 0;
             if (h.shatter && b.shield_phys+b.shield_magic+b.shield_all > 0) {
                 game.emit({Effect::ShieldBreak,h.seat,b.pos,p.pos,0,0,0,0,true,false,b.shield_phys+b.shield_magic+b.shield_all});
                 b.shield_phys = b.shield_magic = b.shield_all = b.shield_end = 0;
@@ -713,6 +725,11 @@ struct Game::Combat {
             };
             soak(b.shield_phys,h.physical); soak(b.shield_magic,h.magic);
             soak(b.shield_all,h.physical); soak(b.shield_all,h.magic); soak(b.shield_all,h.pure);
+            if (camille_ward && had_ward && b.shield_phys+b.shield_magic <= eps) {
+                b.shield_phys = b.shield_magic = 0;
+                if (b.shield_all <= eps) b.shield_end = 0;
+                b.p_ready = t+game.config(1-h.seat).p_cd;
+            }
             if (absorbed > eps)
                 game.emit({Effect::ShieldAbsorb,h.seat,b.pos,p.pos,0,0,0,0,true,false,absorbed});
             if (h.pure > eps)
@@ -803,11 +820,19 @@ void Game::resolve_kit(int i, Combat& combat) {
         const auto& q = c.abilities[4];
         bool connected = targetable && distance <= q.radius+body(1-i,b,t);
         if (connected) {
-            combat.hit(i,q.damage+q.ad*ad(i,p,t),0);
+            combat.hit(i,q.damage+q.ad*ad(i,p,t)+q.bonus_ad*bonus_ad(i,p,t),0);
             combat.slow(1-i,q.fraction,q.duration);
             ++stats[Q1_HIT];
         }
         skill_event("jayce_hammer_q",connected);
+    }
+    if (id == ChampionId::Ahri) {
+        for (const auto& missile : current.projectiles[i]) {
+            if (missile.kind == MissileKind::AhriW) {
+                p.w_ready = std::max(p.w_ready,t+c.abilities[1].cooldown);
+                break;
+            }
+        }
     }
     if (p.dash_skill == SpiritRush && !p.dash) {
         p.dash_skill = OrdinaryDash;
@@ -827,17 +852,21 @@ void Game::resolve_kit(int i, Combat& combat) {
     }
     if (p.aa_windup > 0 && ready(p.aa_windup,t)) {
         p.aa_windup = 0;
+        if (p.aa_boost_end <= t) p.aa_boost = Plain;
+        bool uncancellable = uncancellable_windup(p);
         double range = this->range(i,p,b,t,t)+c.aa_leash;
-        bool connected = targetable && visible(1-i,b,t) && distance <= range;
+        bool connected = targetable && visible(1-i,b,t) && (uncancellable || distance <= range);
         if (visual) visual->swings[i] = {p.face,b.pos,t,t+.32,p.aa_empowered,connected};
-        double kit_magic = 0;
-        if (connected && mage_kit(id) && c.aa_missile_speed <= 0) mage_basic(i,combat,kit_magic);
-        int boost = std::exchange(p.aa_boost,Plain);
-        p.aa_boost_end = 0;
-        if (connected) {
+        if (!connected) {
+            p.aa_ready = t;
+        } else {
+            double kit_magic = 0;
+            if (mage_kit(id) && c.aa_missile_speed <= 0) mage_basic(i,combat,kit_magic);
+            int boost = std::exchange(p.aa_boost,Plain);
+            p.aa_boost_end = 0;
             double physical = ad(i,p,t), magic = kit_magic, pure = 0;
             if (assassin_kit(id)) assassin_basic(i,combat,boost,magic);
-            bool shatter = boost == ChargedFuryStrike;
+            bool shatter = false;
             if (id == ChampionId::Darius) {
                 if (boost == HeavyStrike) {
                     physical *= 1+c.abilities[1].fraction;
@@ -846,12 +875,17 @@ void Game::resolve_kit(int i, Combat& combat) {
                 combat.bleed(i);
             }
             if (id == ChampionId::Renekton) {
-                bool ravage = boost == FuryStrike || shatter;
+                bool ravage = boost == FuryStrike || boost == ChargedFuryStrike;
+                bool consume_fury = boost == FuryStrike && fury_ready(c,p);
+                // A restored pre-upgrade empowered W already spent its Fury.
+                shatter = boost == ChargedFuryStrike || consume_fury;
+                if (consume_fury) p.resource -= 50;
                 if (ravage) {
                     const auto& w = c.abilities[1];
                     physical = w.damage+w.ad*physical;
-                    if (shatter) physical *= 1.55;
+                    if (shatter) physical *= 1.5;
                     combat.control(i,Effect::Stun,w.duration*(shatter ? 2 : 1));
+                    p.aa_self_lock = t+.325;
                     skill_event("renekton_w",true,shatter,shatter ? 3 : 2);
                 }
                 if (!shatter) empower_fury(p,t,ravage ? 10 : 5,health);
@@ -861,18 +895,24 @@ void Game::resolve_kit(int i, Combat& combat) {
                     p.shield_phys = p.shield_magic = 0;
                     double shield = health*c.p_heal;
                     bool magic_primary = p.incoming_magic == p.incoming_physical
-                        ? other.champion == ChampionId::Ahri : p.incoming_magic > p.incoming_physical;
+                        ? (other.champion == ChampionId::Ahri || other.champion == ChampionId::Akali
+                            || other.champion == ChampionId::Hwei || other.champion == ChampionId::Syndra
+                            || other.champion == ChampionId::Ekko)
+                        : p.incoming_magic > p.incoming_physical;
                     if (magic_primary) p.shield_magic = shield;
                     else p.shield_phys = shield;
                     p.shield_end = t+2; p.p_ready = t+c.p_cd;
-                    ++stats[PASSIVE_HIT];
+                    count_combat(i,PASSIVE_HIT,SEAT_PASSIVE_HIT);
                     skill_event("camille_shield",true);
                 }
                 if (boost == BladeFirst || boost == BladeSecond || boost == BladeTrue) {
                     const auto& q = c.abilities[0];
                     physical *= 1+q.ad*(boost == BladeTrue ? 2 : 1);
                     if (boost == BladeTrue) { pure = q.fraction*physical; physical -= pure; }
-                    if (boost == BladeFirst) { p.q_stage = 1; p.q_next = t+1.5; p.q_window = t+q.duration; }
+                    if (boost == BladeFirst) {
+                        p.q_stage = 1; p.q_next = t+1.5; p.q_window = t+q.duration;
+                        p.q_ready = t+q.cooldown; p.q2_lock = t+.25;
+                    }
                     speed(q.move_speed,1,false);
                     ++stats[Q1_HIT+(boost == BladeFirst ? 0 : 1)];
                     skill_event("camille_q",true,boost == BladeTrue,boost == BladeFirst ? 1 : 2);
@@ -885,16 +925,16 @@ void Game::resolve_kit(int i, Combat& combat) {
                 if (!p.form && p.w_charges) { physical *= c.abilities[1].fraction; --p.w_charges; }
             }
             if (c.aa_missile_speed > 0 && !p.form) {
-                const auto& attack = Ability{1,0,0,attack_range(i,p,t)+2*c.body,13,c.aa_missile_speed};
+                const auto& attack = Ability{1,0,0,c.radius*4,13,c.aa_missile_speed};
                 if (auto* launched = shot(MissileKind::RangedAA,attack,physical,true))
                     launched->sunders = boost == CannonSunder;
             } else if (boost == FuryStrike || shatter) {
-                ++stats[AA_HIT];
+                count_combat(i,AA_HIT,SEAT_AA_HIT);
                 int strikes = shatter ? 3 : 2;
                 for (int strike = 0; strike < strikes; ++strike)
                     combat.hit(i,physical/strikes,0,0,0,shatter && strike == 0,true);
             } else {
-                ++stats[AA_HIT];
+                count_combat(i,AA_HIT,SEAT_AA_HIT);
                 combat.hit(i,physical,magic,pure,0,false,true);
             }
         }
@@ -954,14 +994,15 @@ void Game::resolve_kit(int i, Combat& combat) {
         if (cmd == Q) shot(MissileKind::AhriQ,spell,raw);
         if (cmd == E) shot(MissileKind::AhriE,spell,raw);
         if (cmd == W) {
-            speed(spell.fraction,spell.duration,true);
+            speed(spell.fraction,2.,true);
             for (int k = 0; k < 3; ++k) {
                 Vec direction = bearing(k*tau/3);
-                if (auto* spirit = launch(i,{MissileKind::AhriW,p.pos+direction*57,direction,p.pos,b.pos,
+                if (auto* spirit = launch(i,{MissileKind::AhriW,p.pos+direction*150,direction,p.pos,b.pos,
                     std::max(spell.range,spell.bonus_range)*1.5,spell.speed*(1-.18*k),spell.radius,
                     k ? raw*spell.repeat_damage : raw})) {
-                    spirit->activate = t+.08*(k+1);
+                    spirit->activate = t+.25;
                     spirit->expires = t+spell.duration;
+                    spirit->origin_t = t;
                 }
             }
             skill_event("ahri_w",targetable && distance <= fox_fire_range(spell,p,t));
@@ -975,10 +1016,12 @@ void Game::resolve_kit(int i, Combat& combat) {
             p.aura_end = t+spell.duration; p.aura_tick = t+.5;
         }
         if (cmd == E && p.form && targetable) {
-            combat.hit(i,0,spell.damage+enemy_health*spell.fraction);
+            combat.hit(i,0,spell.damage+spell.bonus_ad*bonus_ad(i,p,t)+enemy_health*spell.fraction);
             combat.control(i,Effect::Knockback,spell.duration);
             combat.pulled[1-i] = true; combat.pull_speed[1-i] = spell.knockback/spell.duration;
             combat.anchors[1-i] = clamp(1-i,b.pos+delta.unit()*spell.knockback);
+            p.q_ready = std::max(p.q_ready,t+.4);
+            p.alt_ready[0] = std::max(p.alt_ready[0],t+.4);
             skill_event("jayce_hammer_e",true);
         }
     }
@@ -997,16 +1040,22 @@ void Game::resolve_projectiles(int i, Combat& combat) {
         if (kind == MissileKind::None || kind >= MissileKind::AkaliE) continue;
         if (shot.expires > 0 && shot.expires <= t) { shot = {}; continue; }
         if (kind == MissileKind::AhriW && !shot.tracking) {
-            Vec rotation = bearing(c.dt()*7);
+            Vec rotation = bearing(c.dt()*2.65);
             shot.dir = shot.dir*rotation.x+shot.dir.left()*rotation.y;
-            shot.pos = p.pos+shot.dir*57;
+            shot.pos = p.pos+shot.dir*150;
             shot.to = b.pos;
-            if (shot.activate > t || !combat.targetable(1-i) || !visible(1-i,b,t) ||
-                (b.pos-p.pos).norm() > fox_fire_range(kit.abilities[1],p,t))
+            const auto& w = kit.abilities[1];
+            bool prioritized = p.extra_end > t;
+            bool armed = prioritized ? ready(shot.activate,t) : ready(shot.origin_t+.40,t);
+            double acquire_range = prioritized ? std::max(w.range,w.bonus_range) : w.range;
+            if (!armed || !combat.targetable(1-i) || !visible(1-i,b,t) ||
+                (b.pos-p.pos).norm() > acquire_range)
                 continue;
             shot.tracking = true;
             shot.from = shot.pos;
         }
+        if (kind == MissileKind::AhriQ && shot.returning)
+            shot.speed = std::min(2600.,shot.speed+1900.*c.dt());
         double step = std::min(shot.left,shot.speed*c.dt());
         if (shot.tracking || shot.returning) {
             shot.to = shot.returning ? p.pos : b.pos;
@@ -1042,7 +1091,7 @@ void Game::resolve_projectiles(int i, Combat& combat) {
             if (shot.returning && ((p.pos-next).norm2() <= 16*16 || shot.left <= eps)) shot = {};
             else if (!shot.returning && shot.left <= eps) {
                 shot.returning = true; shot.hit = false; shot.left = 4*c.radius;
-                shot.to = p.pos; shot.dir = (p.pos-next).unit(); shot.speed *= 1.22;
+                shot.to = p.pos; shot.dir = (p.pos-next).unit(); shot.speed = 60.;
             }
             continue;
         }
@@ -1057,7 +1106,7 @@ void Game::resolve_projectiles(int i, Combat& combat) {
             if (attack) {
                 if (mage_kit(kit.champion)) mage_basic(i,combat,shot.magic);
                 combat.hit(i,shot.damage,shot.magic,0,0,false,true);
-                ++stats[AA_HIT];
+                count_combat(i,AA_HIT,SEAT_AA_HIT);
                 if (kit.champion == ChampionId::Ahri) p.extra_end = t+3;
                 if (shot.sunders) { b.shred_end = t+5; b.shred_armor = b.shred_mr = kit.abilities[3].fraction; }
             } else {
@@ -1147,12 +1196,18 @@ void Game::tick() {
         auto& p = current.p[i];
         auto& b = current.p[1-i];
         const auto& kit = config(i);
-        if (p.shield_end <= t) p.shield_phys = p.shield_magic = p.shield_all = 0;
+        if (p.shield_end > 0 && p.shield_end <= t) {
+            if (kit.champion == ChampionId::Camille && (p.shield_phys > 0 || p.shield_magic > 0))
+                p.p_ready = t+kit.p_cd;
+            p.shield_phys = p.shield_magic = p.shield_all = p.shield_end = 0;
+        }
+        if (kit.champion == ChampionId::Irelia && p.channel > t && p.stacks_end > t)
+            p.stacks_end += c.dt();
         if (kit.resource_type == Resource::Mana)
             p.resource = std::min(kit.resource_max,p.resource+kit.resource_regen*c.dt()/5);
         if (kit.resource_type == Resource::Energy)
             p.resource = std::min(kit.resource_max,p.resource+kit.resource_regen*c.dt());
-        if (kit.resource_type == Resource::Fury && p.last_combat+7 < t && p.r_end <= t)
+        if (kit.resource_type == Resource::Fury && p.last_combat+12 < t && p.r_end <= t)
             p.resource = std::max(0.,p.resource-kit.resource_regen*c.dt());
         if (p.pull) {
             Vec d = p.pull_goal-p.pos;
@@ -1177,10 +1232,16 @@ void Game::tick() {
             p.dash_skill = OrdinaryDash;
         } else if (p.dash) {
             if (p.dash_skill == TargetedDash) {
-                double separation = kit.pathing+config(1-i).pathing;
+                bool irelia_q = kit.champion == ChampionId::Irelia;
                 Vec direction = old[1-i]-p.pos;
-                double travel = std::max(0.,direction.norm()-separation);
-                p.dash_goal = p.trail_to = clamp(i,p.pos+direction.unit()*travel);
+                if (irelia_q) {
+                    if (direction.norm2() > eps && direction.dot(p.cast_dir) > 0) p.cast_dir = direction.unit();
+                    p.dash_goal = p.trail_to = clamp(i,old[1-i]+p.cast_dir*100.);
+                } else {
+                    double separation = kit.pathing+config(1-i).pathing;
+                    double travel = std::max(0.,direction.norm()-separation);
+                    p.dash_goal = p.trail_to = clamp(i,p.pos+direction.unit()*travel);
+                }
             }
             Vec d = p.dash_goal-p.pos;
             double step = (new_kit(kit) ? p.dash_speed : kit.e_speed)*c.dt();
@@ -1211,18 +1272,28 @@ void Game::tick() {
     const std::array<Vec,2> moved{current.p[0].pos,current.p[1].pos};
     for (int i = 0; i < 2; ++i) if (target_dash_arrival[i]) {
         auto& p = current.p[i];
+        bool irelia_q = config(i).champion == ChampionId::Irelia;
         double reach = config(i).pathing+config(1-i).pathing;
         Vec direction = moved[1-i]-old[i];
-        double travel = std::max(0.,direction.norm()-reach);
-        double step = p.dash_speed*c.dt();
-        p.dash_goal = p.trail_to = clamp(i,old[i]+direction.unit()*travel);
-        p.pos = clamp(i,old[i]+direction.unit()*std::min(travel,step));
+        if (irelia_q) {
+            if (direction.norm2() > eps && direction.dot(p.cast_dir) > 0) p.cast_dir = direction.unit();
+            Vec dest = clamp(i,moved[1-i]+p.cast_dir*100.);
+            Vec d = dest-old[i];
+            double step = p.dash_speed*c.dt();
+            p.dash_goal = p.trail_to = dest;
+            p.pos = clamp(i,old[i]+d.unit()*std::min(d.norm(),step));
+        } else {
+            double travel = std::max(0.,direction.norm()-reach);
+            double step = p.dash_speed*c.dt();
+            p.dash_goal = p.trail_to = clamp(i,old[i]+direction.unit()*travel);
+            p.pos = clamp(i,old[i]+direction.unit()*std::min(travel,step));
+        }
     }
     for (int i = 0; i < 2; ++i) if (target_dash_arrival[i]) {
         auto& p = current.p[i];
         const auto& b = current.p[1-i];
         double reach = config(i).pathing+config(1-i).pathing+eps;
-        p.dash_hit = (p.pos-b.pos).norm2() <= reach*reach;
+        p.dash_hit = config(i).champion == ChampionId::Irelia || (p.pos-b.pos).norm2() <= reach*reach;
         p.dash = !p.dash_hit;
     }
     auto& a = current.p[0];
@@ -1231,6 +1302,10 @@ void Game::tick() {
     conceal(1,t);
     Vec separation = b.pos-a.pos;
     bool phased = (!new_kit(config(0)) && a.r_end > t) || (!new_kit(config(1)) && b.r_end > t)
+        || (config(0).champion == ChampionId::Darius && a.cast == Q)
+        || (config(1).champion == ChampionId::Darius && b.cast == Q)
+        || (config(0).champion == ChampionId::Camille && a.cast == W)
+        || (config(1).champion == ChampionId::Camille && b.cast == W)
         || a.dash || b.dash || target_dash_arrival[0] || target_dash_arrival[1]
         || a.untargetable > t || b.untargetable > t || a.wall_hang > t || b.wall_hang > t
         || !visible(0,a,t) || !visible(1,b,t);
@@ -1338,13 +1413,15 @@ void Game::tick() {
                 + (c.body == enemy.body ? c.body*((p.r_end > t ? c.r_size : 1.)+(other.r_end > t ? enemy.r_size : 1.)) : body(i,p,t)+body(1-i,other,t));
             bool connected = combat.targetable(1-i) && visible(1-i,other,t) && (other.pos-p.pos).norm2() <= r*r;
             if (visual) visual->swings[i] = {p.face,other.pos,t,t+.32,p.aa_empowered,connected};
-            if (connected) {
-                double magic = p.aa_empowered ? c.p_damage*c.hp : 0.;
+            if (!connected) {
+                p.aa_ready = t;
+            } else {
+                double magic = p.aa_empowered ? c.p_damage*hp_max(1-i,other,t) : 0.;
                 if (p.aa_empowered) {
                     p.p_ready = t+c.p_cd;
-                    ++stats[PASSIVE_HIT];
+                    count_combat(i,PASSIVE_HIT,SEAT_PASSIVE_HIT);
                 }
-                ++stats[AA_HIT];
+                count_combat(i,AA_HIT,SEAT_AA_HIT);
                 double physical = ad(i,p,t), passive_heal = magic*mit(enemy.mr)*c.p_heal;
                 hit(physical,magic,passive_heal,false);
                 if (visual) visual->events.push_back({p.aa_empowered ? Effect::Passive : Effect::Attack,i,other.pos,p.pos,
@@ -1414,8 +1491,10 @@ void Game::tick() {
             p.dash = false;
             p.dash_skill = OrdinaryDash;
             p.wall_hang = p.e_window = 0;
-            if (p.aa_windup > 0) p.aa_ready = t;
-            p.aa_windup = 0;
+            if (p.aa_windup > 0 && !uncancellable_windup(p)) {
+                p.aa_ready = t;
+                p.aa_windup = 0;
+            }
         }
         if (combat.root[i] > t && p.channel <= t) {
             p.root = std::max(p.root,combat.root[i]);

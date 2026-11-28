@@ -33,13 +33,13 @@
     "attack_speed": 0.658,
     "attack_speed_ratio": 0.625,
     "attack_speed_growth": 0.02,
-    "windup": 0.22043,
+    "windup": 0.1875,
     "speed": 330,
     "attack_range": 550,
     "radius": 65,
     "pathing_radius": 35,
     "select_radius": 125,
-    "attack_leash": 0,
+    "attack_leash": 300,
     "missile_speed": 1800,
     "followup_range": 0
   },
@@ -51,10 +51,10 @@
   "passive": {
     "cooldown": 8,
     "duration": 4,
-    "mana": 20
+    "mana": 40
   },
   "q": {
-    "cooldown": 7,
+    "cooldown": 6.3636363636,
     "cost": 50,
     "range": 800,
     "radius": 210,
@@ -75,7 +75,7 @@
     "cooldown": 17,
     "cost": 60,
     "cast": 0.25,
-    "range": 650,
+    "range": 700,
     "radius": 100,
     "speed": 2000,
     "damage": 60,

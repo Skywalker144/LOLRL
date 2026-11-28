@@ -146,7 +146,7 @@ def test_fury_generation_from_hits(hp, expected):
     game = scenario("renekton", "camille", 220, hp=(hp, 5000))
     hit = tick(game, 10, first=action(Cmd.ATTACK))
     assert hit["players"][0]["resource"] == pytest.approx(expected)
-    assert tick(game, 270)["players"][0]["resource"] < expected
+    assert tick(game, 400)["players"][0]["resource"] < expected
 
 
 def test_renekton_ultimate_shield_break_and_stun():
@@ -166,17 +166,21 @@ def test_renekton_ultimate_shield_break_and_stun():
     shielded = tick(game, 10, second=action(Cmd.ATTACK))
     assert shielded["players"][1]["shield_magic"] > 0
     charging = tick(game, first=action(Cmd.W))
-    assert charging["players"][0]["resource"] < 10
+    assert charging["players"][0]["resource"] >= 50
     swing = list(frames(game, 16, action(Cmd.ATTACK)))
-    final_events = swing[-1]["events"]
+    assert swing[-1]["players"][0]["resource"] < 10
+    break_frame = next(f for f in swing if any(e["type"] == "shield_break" for e in f["events"]))
+    final_events = break_frame["events"]
     break_index = next(i for i, event in enumerate(final_events) if event["type"] == "shield_break")
     absorbed = sum(e["amount"] for e in final_events[:break_index] if e["type"] == "shield_absorb")
-    ward_left = swing[-2]["players"][1]["shield_magic"]-absorbed
+    break_pos = swing.index(break_frame)
+    prev_shield = (shielded if break_pos == 0 else swing[break_pos - 1])["players"][1]["shield_magic"]
+    ward_left = prev_shield - absorbed
     assert ward_left > 0
     assert final_events[break_index]["amount"] == pytest.approx(ward_left)
     assert len(events(swing, "aa_hit")) == 3
     assert swing[-1]["players"][1]["shield_magic"] == 0
-    assert swing[-1]["players"][1]["stun"] == pytest.approx(1.5)
+    assert break_frame["players"][1]["stun"] == pytest.approx(1.5)
 
 
 def test_renekton_second_dash_spends_fury_and_shreds_armor():
@@ -257,7 +261,7 @@ def test_camille_mobile_sweep_applies_an_outer_only_slow_and_heal():
     tick(outer, first=action(Cmd.W))
     assert outer.observe(0)[1][Cmd.MOVE]
     assert tick(outer, 5, first=action(Cmd.MOVE))["players"][0]["pos"][0] > 0
-    outer.advance(((Cmd.STOP, 0, 0), NOOP), points=(True, False), ticks=24)
+    outer.advance(((Cmd.STOP, 0, 0), NOOP), points=(True, False), ticks=32)
     edge = outer.snapshot()
     assert edge["players"][1]["slow"] > 0
     assert edge["players"][0]["hp"] > 700+30
@@ -360,7 +364,7 @@ def test_ahri_orbiting_spirits_acquire_targets_and_mana_regenerates():
     impacts = [row for row in events(moved,"projectile_impact") if row["kind"] == "ahri_w"]
     assert len(impacts) == 3
     assert moved[-1]["players"][0]["resource"] > cast["players"][0]["resource"]
-    assert moved[-1]["players"][0]["stacks"] == 3
+    assert moved[-1]["players"][0]["stacks"] == 0
 
 
 def test_ahri_fox_fire_extends_acquisition_after_a_landed_auto():
@@ -380,12 +384,12 @@ def test_jayce_independent_cooldowns_gate_and_hammer_knockback():
     game = scenario("jayce", "ahri", positions=((-450, 0), (470, 0)))
     gate = tick(game, first=action(Cmd.E))["zones"][0]
     assert gate["kind"] == "jayce_gate"
-    assert gate["pos"] == (-107.5, 0)
+    assert gate["pos"] == (-125.0, 0)
     flight = list(frames(game, 31, action(Cmd.Q)))
     normal = [m for f in flight for m in f["missiles"] if m["kind"] == "jayce_q" and not m["accelerated"]]
     boosted = [m for f in flight for m in f["missiles"] if m["kind"] == "jayce_q" and m["accelerated"]]
     assert normal and boosted
-    assert (normal[0]["radius"], boosted[0]["radius"]) == (175, 250)
+    assert (normal[0]["radius"], boosted[0]["radius"]) == (170, 250)
     assert normal[0]["width"] == boosted[0]["width"] == 70
     assert boosted[1]["pos"][0] - boosted[0]["pos"][0] == pytest.approx(2350/30)
     assert boosted[0]["to"][0] > normal[0]["to"][0]+500
@@ -474,3 +478,75 @@ def test_batch_cross_champion_sampler_symmetry_and_privileged_delay():
         for before, after in zip(group.advance(inputs), restored.advance(inputs)):
             np.testing.assert_array_equal(before, after)
     np.testing.assert_array_equal(group.observe()[0], restored.observe()[0])
+
+
+def test_aa_leash_and_uncancellable_windups():
+    # Walking slightly outside attack range during windup still completes via 300u leash.
+    kited = scenario("darius", "ahri", 300)
+    kited.advance((action(Cmd.ATTACK), action(Cmd.MOVE, 0, 0)), ticks=2)
+    miss_or_hit = list(frames(kited, 12, NOOP, action(Cmd.MOVE, 0, 0)))
+    assert len(events(miss_or_hit, "aa_hit")) == 1
+
+    # Flashing >300u past leash cancels normal AA and refunds cooldown.
+    escaped = scenario("aatrox", "ahri", 300)
+    tick(escaped, 2, first=action(Cmd.ATTACK))
+    escaped.advance((NOOP, (Cmd.FLASH, 900, 0)), points=(False, True), ticks=10)
+    snap = escaped.snapshot()
+    assert snap["players"][1]["hp"] == snap["players"][1]["hp_max"]
+    assert snap["players"][0]["aa_cd"] == 0
+
+    # Uncancellable windups (Camille Q, Darius W, Akali P) finish despite >300u flash or stun.
+    camille = scenario("camille", "ahri", 230)
+    tick(camille, first=action(Cmd.Q))
+    tick(camille, 2, first=action(Cmd.ATTACK))
+    camille.advance((NOOP, (Cmd.FLASH, 900, 0)), points=(False, True), ticks=1)
+    assert events(frames(camille, 12), "aa_hit")
+
+    darius = scenario("darius", "irelia", 260)
+    tick(darius, first=action(Cmd.W))
+    tick(darius, 2, first=action(Cmd.ATTACK))
+    darius.advance((NOOP, (Cmd.E, 0, -50)), points=(False, True), ticks=1)
+    darius.advance((NOOP, (Cmd.E, 0, 50)), points=(False, True), ticks=14)
+    assert darius.snapshot()["players"][1]["hp"] < darius.snapshot()["players"][1]["hp_max"] - 70
+    assert darius.snapshot()["players"][0]["stacks"] == 1
+
+
+def test_aatrox_passive_uses_target_max_hp():
+    # Aatrox passive uses target max HP, not Aatrox's own max HP.
+    low = scenario("aatrox", "syndra", 350, hp=(1100.3, 978.0))
+    high = scenario("aatrox", "renekton", 350, hp=(1100.3, 1398.45))
+    tick(high, 8, second=action(Cmd.R))
+    e_low, = events(frames(low, 12, action(Cmd.ATTACK)), "passive_hit")
+    e_high, = events(frames(high, 12, action(Cmd.ATTACK)), "passive_hit")
+    # Convert post-mitigation magic back to raw to verify it scales with target hp_max.
+    raw_low = e_low["magic"] * (100 + _arena.attributes(load_champion("syndra"))["mr"]) / 100
+    raw_high = e_high["magic"] * (100 + _arena.attributes(load_champion("renekton"))["mr"]) / 100
+    assert raw_high > raw_low * 1.35
+
+
+def test_jayce_hammer_e_roots_and_locks_q():
+    game = scenario("jayce", "ahri", 365)  # edge distance = 365 - 65 - 65 = 235 <= 240
+    tick(game, first=action(Cmd.R))
+    assert game.observe(0)[1][Cmd.E]
+    casting = tick(game, 2, first=action(Cmd.E))
+    assert casting["players"][1]["root"] > 0
+    assert not game.observe(1)[1][Cmd.MOVE]
+    landed = tick(game, 10)
+    assert landed["players"][0]["q_cd"] == pytest.approx(0.4 - 4/30, abs=1/30)
+    assert landed["players"][0]["alt_cds"]["q"] == pytest.approx(0.4 - 4/30, abs=1/30)
+    assert landed["players"][1]["hp"] < landed["players"][1]["hp_max"] - 75
+
+
+def test_renekton_w_quick_windup_15x_empowered_and_r_cancel():
+    game = scenario("renekton", "aatrox", 220)
+    tick(game, 200, first=action(Cmd.R))
+    before = game.snapshot()
+    assert before["players"][0]["resource"] >= 50
+    tick(game, first=action(Cmd.W))
+    # Fury not consumed until W connects; W strikes in 0.2s (6 ticks).
+    assert game.snapshot()["players"][0]["resource"] >= 50
+    strike = list(frames(game, 8, action(Cmd.ATTACK)))
+    assert len(events(strike, "aa_hit")) == 3
+    assert strike[-1]["players"][0]["resource"] < before["players"][0]["resource"] - 40
+    # During 0.325s post-W self-lock, MOVE is blocked until R or lock expiry.
+    assert not game.observe(0)[1][Cmd.MOVE]

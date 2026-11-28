@@ -43,14 +43,14 @@ bool Game::assassin_legal(int i, int command, const Fighter& enemy, double t, do
         if (command == Q) return ready_to_cast && !rooted && !p.dash && lock(spell.range);
         if (command == E) {
             auto* blade = find_object(i,ObjectKind::IreliaBlade,t);
-            if (blade && blade->stage == 1) return true;
+            if (blade && blade->stage == 1) return ready(blade->at,t);
         }
         break;
     case ChampionId::Talon:
-        if (command == Q) return ready_to_cast && !p.dash && lock(rooted ? spell.inner : spell.range);
+        if (command == Q) return ready_to_cast && !p.dash && lock(rooted ? spell.inner+body(i,p,t)+body(1-i,live_enemy,t) : spell.range);
         if (command == E) return !rooted && !p.dash && ready_to_cast
             && c.radius-kit.body-p.pos.norm() <= 260 && ready(p.wall_ready[wall_sector(p.pos)],t);
-        if (command == R && p.recast_r > t) return true;
+        if (command == R && p.recast_r > t) return ready(p.r_next,t);
         break;
     case ChampionId::Zed:
         if (command == W) {
@@ -87,21 +87,24 @@ void Game::cast_assassin(int i, const Action& a, double t) {
         std::array<double*,4> cooldown{&p.q_ready,&p.w_ready,&p.e_ready,&p.r_ready};
         *cooldown[a.cmd-Q] = t+spell.cooldown;
         p.resource = std::max(0.,p.resource-spell.cost);
-        if (a.cmd == Q) ++stats[Q1_CAST];
-        if (a.cmd == W) ++stats[W_CAST];
-        if (a.cmd == R) { ++stats[R_CAST]; stats[R_TIME] += t; stats[R_HP] += p.hp/kit.hp; }
+        if (a.cmd == Q) count_combat(i,Q1_CAST,SEAT_Q_CAST);
+        if (a.cmd == W) count_combat(i,W_CAST,SEAT_W_CAST);
+        if (a.cmd == R) { count_combat(i,R_CAST,SEAT_R_CAST); stats[R_TIME] += t; stats[R_HP] += p.hp/kit.hp; }
     };
     auto dash_to_enemy = [&](int variant, bool tracking) {
         Vec direction = (enemy.pos-p.pos).unit();
-        double separation = tracking ? kit.pathing+config(1-i).pathing
+        double separation = kit.champion == ChampionId::Irelia ? -100.
+            : tracking ? kit.pathing+config(1-i).pathing
             : (body(i,p,t)+body(1-i,enemy,t))*.7;
+        double dash_speed = kit.champion == ChampionId::Irelia ? 1400.+ms(i,p,t)
+            : spell.move_speed > 0 && tracking ? spell.move_speed : spell.speed;
         Vec goal = enemy.pos-direction*separation;
-        start(tracking ? 0. : (goal-p.pos).norm()/spell.speed,variant);
-        apply_dash(i,goal,spell.speed,tracking ? TargetedDash : OrdinaryDash,t);
+        start(tracking ? 0. : (goal-p.pos).norm()/dash_speed,variant);
+        apply_dash(i,goal,dash_speed,tracking ? TargetedDash : OrdinaryDash,t);
     };
     switch (kit.champion) {
     case ChampionId::Akali:
-        if (a.cmd != W) p.reveal_end = t+.90;
+        if (a.cmd != W) p.reveal_end = t+1.;
         if (a.cmd == W) {
             spend();
             p.resource = std::min(kit.resource_max,p.resource+spell.damage);
@@ -113,7 +116,7 @@ void Game::cast_assassin(int i, const Action& a, double t) {
         } else if (a.cmd == E && p.mark_kind == MarkKind::AkaliE && p.mark_end > t) {
             p.mark_kind = MarkKind::None;
             p.mark_end = p.e_window = 0;
-            dash_to_enemy(2,true);
+            start(.1,4);
         } else if (a.cmd == E) {
             spend();
             start(spell.cast);
@@ -121,7 +124,7 @@ void Game::cast_assassin(int i, const Action& a, double t) {
             p.recast_r = p.r_end = 0;
             p.r_charges = 0;
             start(0,2);
-            apply_dash(i,p.pos+p.cast_dir*750,spell.speed,AkaliUltimateDash,t);
+            apply_dash(i,p.pos+p.cast_dir*800.,spell.return_speed > 0 ? spell.return_speed : 3000.,AkaliUltimateDash,t);
         } else {
             spend();
             start(spell.cast);
@@ -131,7 +134,9 @@ void Game::cast_assassin(int i, const Action& a, double t) {
     case ChampionId::Irelia:
         if (a.cmd == W && p.channel > t) {
             p.cast_dir = a.dir;
-            p.cast_end = t;
+            p.extra_damage = t-p.cast_start;
+            p.channel = 0;
+            p.cast_end = t+.25;
             return;
         }
         if (a.cmd == E) {
@@ -144,13 +149,14 @@ void Game::cast_assassin(int i, const Action& a, double t) {
             } else {
                 spend();
                 p.e_window = t+spell.duration;
-                place(i,{ObjectKind::IreliaBlade,point,a.dir,point,spell.radius,0,p.e_window,t,0,0,0,1});
+                place(i,{ObjectKind::IreliaBlade,point,a.dir,point,spell.radius,0,p.e_window,t+.15,0,0,0,1});
             }
             return;
         }
         spend();
         if (a.cmd == W) {
             start(spell.duration);
+            p.extra_damage = 0;
             p.channel = p.cast_end;
             p.dash = false;
         } else if (a.cmd == Q) dash_to_enemy(1,true);
@@ -169,11 +175,12 @@ void Game::cast_assassin(int i, const Action& a, double t) {
             Vec direction = a.dir-radial*std::max(0.,a.dir.dot(radial));
             if (direction.norm2() <= eps) direction = radial.left();
             p.wall_ready[sector] = t+spell.duration;
-            apply_dash(i,p.pos+direction.unit()*spell.range,spell.speed,OrdinaryDash,t);
+            apply_dash(i,p.pos+direction.unit()*spell.range,ms(i,p,t),OrdinaryDash,t);
         } else if (a.cmd == Q) {
             if (blades && p.recast_r > t) blades->stage = 3;
-            if (in_circle(p.pos,enemy.pos,spell.inner)) start(spell.cast,2);
-            else dash_to_enemy(1,false);
+            if (in_circle(p.pos,enemy.pos,spell.inner+body(i,p,t)+body(1-i,enemy,t)))
+                start(kit.windup/attack_speed(i,p,t),2);
+            else dash_to_enemy(1,true);
         } else start(spell.cast);
         return;
     }
@@ -195,7 +202,7 @@ void Game::cast_assassin(int i, const Action& a, double t) {
         }
         spend();
         if (a.cmd == W) {
-            Vec target = clamp(i,p.pos+a.dir*std::min(a.distance,spell.range));
+            Vec target = clamp(i,p.pos+a.dir*std::clamp(a.distance,325.,spell.range));
             p.e_window = t+spell.duration;
             Vec delta = target-p.pos;
             double flight = spell.speed > 0 ? delta.norm()/spell.speed : 0;
@@ -208,7 +215,7 @@ void Game::cast_assassin(int i, const Action& a, double t) {
                 p.dash = false;
                 p.r_end = p.recast_r = t+spell.duration;
                 p.r_charges = 1;
-                place(i,{ObjectKind::ZedShadowR,p.pos,a.dir,{},0,0,p.recast_r,t});
+                place(i,{ObjectKind::ZedShadowR,p.pos,a.dir,{},0,0,t+9.,t});
             }
         }
         return;
@@ -222,9 +229,15 @@ void Game::assassin_mark(int i, double t) {
     const auto& b = current.p[1-i];
     switch (config(i).champion) {
     case ChampionId::Akali:
-        if (!find_object(i,ObjectKind::AkaliRing,t) && p.aa_boost_end <= t) {
+        if (p.aa_boost_end <= t) {
             const auto& kit = config(i);
-            place(i,{ObjectKind::AkaliRing,b.pos,{},b.pos,kit.p_range,0,t+4});
+            Vec center = clamp(i,b.pos+(p.pos-b.pos).unit()*120.);
+            if (auto* ring = find_object(i,ObjectKind::AkaliRing,t)) {
+                ring->pos = ring->to = center;
+                ring->end = t+4;
+            } else {
+                place(i,{ObjectKind::AkaliRing,center,{},center,kit.p_range,0,t+4});
+            }
             assassin_speed(p,t,kit.p_speed,2,true);
         }
         break;
@@ -233,8 +246,10 @@ void Game::assassin_mark(int i, double t) {
         p.stacks_end = t+6;
         break;
     case ChampionId::Talon:
-        p.stacks = p.stacks_end > t ? std::min(3,p.stacks+1) : 1;
-        p.stacks_end = t+6;
+        if (p.extra_end <= t) {
+            p.stacks = p.stacks_end > t ? std::min(3,p.stacks+1) : 1;
+            p.stacks_end = t+6;
+        }
         break;
     default: break;
     }
@@ -249,7 +264,7 @@ void Game::assassin_basic(int i, Combat& combat, int boost, double& magic) {
     case ChampionId::Akali:
         if (boost == AkaliStrike) {
             magic += kit.p_damage+kit.p_ad*bonus_ad(i,p,t);
-            ++stats[PASSIVE_HIT];
+            count_combat(i,PASSIVE_HIT,SEAT_PASSIVE_HIT);
         }
         break;
     case ChampionId::Irelia:
@@ -257,7 +272,7 @@ void Game::assassin_basic(int i, Combat& combat, int boost, double& magic) {
             p.stacks_end = t+6;
             if (p.stacks == 4) {
                 magic += kit.p_damage+kit.p_ad*bonus_ad(i,p,t);
-                ++stats[PASSIVE_HIT];
+                count_combat(i,PASSIVE_HIT,SEAT_PASSIVE_HIT);
             }
         }
         break;
@@ -270,7 +285,7 @@ void Game::assassin_basic(int i, Combat& combat, int boost, double& magic) {
                 p.extra_damage = kit.p_damage+kit.p_ad*bonus_ad(i,p,t);
                 p.extra_tick = t+.5;
                 p.extra_end = t+2;
-                ++stats[PASSIVE_HIT];
+                count_combat(i,PASSIVE_HIT,SEAT_PASSIVE_HIT);
             }
         }
         break;
@@ -278,7 +293,7 @@ void Game::assassin_basic(int i, Combat& combat, int boost, double& magic) {
         if (ready(p.p_ready,t) && b.hp < .5*hp_max(1-i,b,t)) {
             magic += kit.p_damage*hp_max(1-i,b,t);
             p.p_ready = t+kit.p_cd;
-            ++stats[PASSIVE_HIT];
+            count_combat(i,PASSIVE_HIT,SEAT_PASSIVE_HIT);
         }
         break;
     default: break;
@@ -304,14 +319,25 @@ void Game::resolve_assassin(int i, Combat& combat) {
         p.mark_end = p.mark_damage = 0;
     }
     if (kit.champion == ChampionId::Akali) {
+        if (find_object(i,ObjectKind::AkaliSmoke,t))
+            p.w_ready = std::max(p.w_ready,t+kit.abilities[1].cooldown);
         if (auto* ring = find_object(i,ObjectKind::AkaliRing,t); ring && !in_circle(p.pos,ring->pos,ring->radius)) {
             ring->end = t;
             p.aa_boost = AkaliStrike;
             p.aa_boost_end = t+4;
-            assassin_speed(p,t,kit.p_speed,1.5,true);
+            assassin_speed(p,t,kit.p_speed,2,true);
         }
     }
     if (kit.champion == ChampionId::Irelia) {
+        for (auto& blade : current.objects[i]) {
+            if (blade.kind == ObjectKind::IreliaBlade && blade.stage == 1 && ready(blade.end,t+c.dt())) {
+                const auto& e = kit.abilities[2];
+                blade.to = p.pos;
+                blade.stage = 2;
+                blade.at = t+e.delay;
+                blade.end = blade.at+.24;
+            }
+        }
         if (auto* blade = find_object(i,ObjectKind::IreliaBlade,t);
             blade && blade->stage == 2 && !blade->used && ready(blade->at,t)) {
             const auto& e = kit.abilities[2];
@@ -356,6 +382,7 @@ void Game::resolve_assassin(int i, Combat& combat) {
         for (auto& blades : current.objects[i]) {
             if (blades.kind != ObjectKind::TalonBlades || t > blades.end+c.dt()+eps) continue;
             if (!blades.speed) {
+                p.r_ready = std::max(p.r_ready,t+r.cooldown);
                 if (blades.used || (t < blades.end && blades.stage < 2 && p.aa_windup == 0)) continue;
                 blades.stage = blades.stage == 3 || p.aa_windup > 0 ? 3 : 2;
                 blades.to = blades.stage == 3 ? b.pos : p.pos;
@@ -420,15 +447,26 @@ void Game::resolve_assassin(int i, Combat& combat) {
     auto projectile = [&](MissileKind kind,Vec origin,Vec heading,double damage) {
         return launch(i,{kind,origin,heading,origin,origin+heading*spell.range,spell.range,spell.speed,spell.radius,damage});
     };
+    if (kit.champion == ChampionId::Akali && cmd == E && p.cast_variant == 4) {
+        if (p.root > t) { p.cast = NOOP; return; }
+        p.cast_variant = 2;
+        Vec direction = delta.unit();
+        Vec goal = b.pos-direction*(kit.pathing+config(1-i).pathing);
+        double dash_speed = spell.move_speed > 0 ? spell.move_speed : 1500.;
+        apply_dash(i,goal,dash_speed,TargetedDash,t);
+        return;
+    }
     if (kit.champion == ChampionId::Akali && cmd == R) {
         if (p.cast_variant == 1) {
             if (locked(p,t) || p.root > t) { p.cast = NOOP; return; }
             Vec direction = visible(1-i,b,t) ? delta.unit() : p.cast_dir;
             p.cast_variant = 3;
             p.r_next = t+spell.delay;
-            p.recast_r = p.r_end = p.r_next+spell.duration;
+            p.recast_r = p.r_end = p.cast_start+spell.duration;
             p.r_charges = 1;
-            apply_dash(i,p.pos+direction*715,spell.speed,AkaliUltimateDash,t);
+            double dash_dist = visible(1-i,b,t) && delta.dot(direction) > 0
+                ? std::clamp(delta.norm()+150.,750.,900.) : 750.;
+            apply_dash(i,p.pos+direction*dash_dist,spell.speed,AkaliUltimateDash,t);
             return;
         }
         if (p.dash_skill != AkaliUltimateDash) { p.cast = NOOP; return; }
@@ -450,6 +488,12 @@ void Game::resolve_assassin(int i, Combat& combat) {
         }
         return;
     }
+    if (kit.champion == ChampionId::Irelia && cmd == W && p.channel > t) {
+        p.extra_damage = spell.duration;
+        p.channel = 0;
+        p.cast_end = t+.25;
+        return;
+    }
     p.cast = NOOP;
     bool arrived = p.dash_skill == TargetedDash && p.dash_hit;
     if (p.dash_skill == TargetedDash) p.dash_skill = OrdinaryDash;
@@ -464,7 +508,7 @@ void Game::resolve_assassin(int i, Combat& combat) {
             strike("akali_q",hit);
         } else if (cmd == E && p.cast_variant == 1) {
             projectile(MissileKind::AkaliE,p.pos,p.cast_dir,raw*spell.fraction);
-            apply_dash(i,p.pos-p.cast_dir*spell.inner,spell.speed,OrdinaryDash,t);
+            apply_dash(i,p.pos-p.cast_dir*spell.inner,spell.move_speed > 0 ? spell.move_speed : 1500.,OrdinaryDash,t);
         } else if (cmd == E) {
             bool hit = targetable && arrived;
             if (hit) combat.hit(i,0,raw*(1-spell.fraction));
@@ -475,18 +519,21 @@ void Game::resolve_assassin(int i, Combat& combat) {
         if (cmd == Q) {
             bool hit = targetable && arrived;
             if (hit) {
-                combat.hit(i,raw,0,0,total_ad*spell.fraction);
+                double onhit = p.stacks_end > t && p.stacks == 4 ? kit.p_damage+kit.p_ad*bonus_ad(i,p,t) : 0.;
+                if (onhit > 0) count_combat(i,PASSIVE_HIT,SEAT_PASSIVE_HIT);
+                combat.hit(i,raw,onhit,0,total_ad*spell.fraction);
                 if (p.mark_kind == MarkKind::Irelia && p.mark_end > t) {
                     p.mark_kind = MarkKind::None;
                     p.mark_end = 0;
-                    p.q_ready = t;
+                    p.q_ready = std::min(p.q_ready,t+.2);
                 }
             }
             strike("irelia_q",hit);
         } else if (cmd == W) {
-            double charge = std::clamp((p.cast_end-p.cast_start)/spell.charge_time,0.,1.);
+            double held = p.extra_damage > 0 ? p.extra_damage : p.cast_end-p.cast_start;
+            double charge = std::clamp(held/spell.charge_time,0.,1.);
             double charged_damage = spell.empowered_damage+spell.empowered_ad*total_ad;
-            p.channel = 0;
+            p.channel = p.extra_damage = 0;
             double radius = spell.radius+target_body;
             bool hit = targetable && segment_dist2(b.pos,p.pos,p.pos+p.cast_dir*spell.range)
                 <= radius*radius;
@@ -496,20 +543,27 @@ void Game::resolve_assassin(int i, Combat& combat) {
         break;
     case ChampionId::Talon:
         if (cmd == Q) {
-            bool hit = targetable && visible(1-i,b,t) && in_circle(p.pos,b.pos,235);
-            if (hit) combat.hit(i,raw*(p.cast_variant == 2 ? 1.5 : 1.),0);
+            bool melee = p.cast_variant == 2;
+            bool hit = targetable && (melee
+                ? visible(1-i,b,t) && in_circle(p.pos,b.pos,spell.inner+body(i,p,t)+target_body)
+                : arrived);
+            if (hit) combat.hit(i,raw*(melee ? 1.5 : 1.),0);
             p.aa_ready = t;
             strike("talon_q",hit,p.cast_variant);
         } else if (cmd == W) {
             p.q_hits = 0;
             for (int blade = -1; blade <= 1; ++blade) {
                 Vec rotation = bearing(spell.angle*.5*blade);
-                projectile(MissileKind::TalonW,p.pos,p.cast_dir*rotation.x+p.cast_dir.left()*rotation.y,raw);
+                Vec heading = p.cast_dir*rotation.x+p.cast_dir.left()*rotation.y;
+                double dist = blade == 0 ? spell.range : spell.range-50.;
+                double speed = blade == 0 ? spell.speed : 2429.;
+                launch(i,{MissileKind::TalonW,p.pos,heading,p.pos,p.pos+heading*dist,dist,speed,spell.radius,raw});
             }
         } else if (cmd == R) {
             bool hit = targetable && in_circle(p.pos,b.pos,spell.range+target_body);
             if (hit) combat.hit(i,raw,0);
             p.stealth = p.r_end = p.recast_r = t+spell.duration;
+            p.r_next = t+1.;
             p.r_charges = 1;
             assassin_speed(p,t,spell.fraction,spell.duration);
             place(i,{ObjectKind::TalonBlades,p.pos,p.face,p.pos,spell.range,0,p.recast_r,t,0,raw,0,1});
@@ -543,7 +597,7 @@ void Game::resolve_assassin(int i, Combat& combat) {
             p.r_next = t+spell.delay;
             if (targetable && visible(1-i,b,t)) {
                 Vec from = p.pos;
-                p.pos = clamp(i,b.pos+delta.unit()*100);
+                p.pos = clamp(i,b.pos+delta.unit()*125.);
                 p.mark_kind = MarkKind::ZedR;
                 p.mark_end = t+3;
                 p.mark_damage = 0;
@@ -604,7 +658,7 @@ void Game::resolve_assassin_projectiles(int i, Combat& combat) {
                 place(i,{ObjectKind::IreliaWall,b.pos,shot.dir,b.pos,r.inner,0,t+r.duration,t,0,r.damage});
             } else if (kind == MissileKind::ZedQ) {
                 int former = p.q_hits++;
-                combat.hit(i,shot.damage*(former ? .6 : 1.),0);
+                combat.hit(i,shot.damage,0);
                 if (former == 1) p.resource = std::min(kit.resource_max,p.resource+30);
                 ++stats[Q1_HIT];
             } else {

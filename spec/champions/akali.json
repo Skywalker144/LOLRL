@@ -39,7 +39,7 @@
     "radius": 65,
     "pathing_radius": 30.0,
     "select_radius": 100.0,
-    "attack_leash": 0,
+    "attack_leash": 300,
     "missile_speed": 0,
     "followup_range": 250
   },
@@ -57,17 +57,17 @@
   },
   "q": {
     "cooldown": 1.5,
-    "cast": 0.25,
+    "cast": 0.225,
     "cost": 90,
-    "range": 550,
+    "range": 500,
     "damage": 95,
     "ad": 0.65,
-    "inner_radius": 400,
+    "inner_radius": 380,
     "angle": 0.7853981633974483
   },
   "w": {
     "cooldown": 20,
-    "range": 350,
+    "range": 250,
     "radius": 350,
     "damage": 100,
     "duration": 5,
@@ -79,25 +79,27 @@
     "cost": 30,
     "range": 825,
     "radius": 60,
-    "speed": 1900,
+    "speed": 1800,
     "damage": 70,
     "inner_radius": 400,
     "duration": 3,
     "ad": 1,
-    "fraction": 0.3
+    "fraction": 0.3,
+    "move_speed": 1500
   },
   "r": {
     "cooldown": 120,
-    "cast": 0.15,
+    "cast": 0.25,
     "range": 675,
     "radius": 110,
-    "speed": 2200,
+    "speed": 1500,
     "damage": 110,
     "duration": 10,
     "bonus_ad": 0.5,
     "empowered_damage": 70,
     "delay": 2.5,
-    "fraction": 0.3
+    "fraction": 0.3,
+    "return_speed": 3000
   },
   "flash": {
     "cooldown": 300,

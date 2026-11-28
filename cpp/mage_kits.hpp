@@ -70,7 +70,7 @@ bool Game::mage_legal(int i, int command, const Fighter& enemy, double t) const 
             return (p.pos-enemy.pos).norm2() <= range*range && ready(enemy.untargetable,t) && visible(1-i,enemy,t);
         }
     }
-    if (kit.champion == ChampionId::Ekko && (command == E || command == R))
+    if (kit.champion == ChampionId::Ekko && command == E)
         return !p.dash && p.root <= t;
     return true;
 }
@@ -126,7 +126,7 @@ void Game::cast_mage(int i, const Action& action, double t) {
             nearest->pos = p.pos;
             p.w_charges = 1;
             p.resource = std::max(0.,p.resource-spell.cost);
-            ++stats[W_CAST];
+            count_combat(i,W_CAST,SEAT_W_CAST);
         }
         return;
     }
@@ -134,10 +134,10 @@ void Game::cast_mage(int i, const Action& action, double t) {
     const std::array<double*,4> cooldown{&p.q_ready,&p.w_ready,&p.e_ready,&p.r_ready};
     *cooldown[cooldown_slot] = t+kit.abilities[cooldown_slot].cooldown;
     p.resource = std::max(0.,p.resource-spell.cost);
-    if (cooldown_slot == QSlot) ++stats[Q1_CAST];
-    if (cooldown_slot == WSlot) ++stats[W_CAST];
+    if (cooldown_slot == QSlot) count_combat(i,Q1_CAST,SEAT_Q_CAST);
+    if (cooldown_slot == WSlot) count_combat(i,W_CAST,SEAT_W_CAST);
     if (command == R) {
-        ++stats[R_CAST];
+        count_combat(i,R_CAST,SEAT_R_CAST);
         stats[R_TIME] += t;
         stats[R_HP] += p.hp/hp_max(i,p,t);
     }
@@ -171,6 +171,12 @@ void Game::cast_mage(int i, const Action& action, double t) {
     p.cast = command;
     p.cast_start = t;
     p.cast_end = t+spell.cast;
+    if (id == ChampionId::Hwei && slot == WWSlot) {
+        p.shield_end = std::max(p.shield_end,t+1.);
+        p.shield_all = std::max(p.shield_all,spell.damage*.5);
+        if (auto* pool = place(i,persistent(ObjectKind::HweiWW,goal,t,t+spell.duration,spell.radius)))
+            pool->next = t+.25;
+    }
     if (spell.cast > 0 && !mage_travel(id,slot,command)) p.motion = NOOP;
     if (id != ChampionId::Ekko || command != R) p.face = action.dir;
 }
@@ -191,7 +197,7 @@ void Game::mage_passive(int i, Combat& combat, double& magic, int source) {
         bool marked = p.mark_kind == MarkKind::HweiSignature && p.mark_end > t;
         if (marked) {
             if (p.extra_damage == source) return;
-            place(i,persistent(ObjectKind::HweiSignature,b.pos,t+.85,t+1,225.));
+            place(i,persistent(ObjectKind::HweiSignature,b.pos,t+.85,t+1,285.));
             p.mark_end = 0;
             p.mark_kind = MarkKind::None;
         } else {
@@ -207,7 +213,7 @@ void Game::mage_passive(int i, Combat& combat, double& magic, int source) {
             p.stacks_end = 0;
             p.p_ready = t+kit.p_cd;
             p.resource = std::min(kit.resource_max,p.resource+kit.p_mana);
-            ++stats[PASSIVE_HIT];
+            count_combat(i,PASSIVE_HIT,SEAT_PASSIVE_HIT);
         }
     } else if (kit.champion == ChampionId::Ekko && ready(p.p_ready,t)) {
         if (p.stacks_end <= t) p.stacks = 0;
@@ -217,7 +223,7 @@ void Game::mage_passive(int i, Combat& combat, double& magic, int source) {
             p.p_ready = t+kit.p_cd;
             magic += kit.p_damage;
             mage_speed(p,t,kit.p_duration,kit.p_speed);
-            ++stats[PASSIVE_HIT];
+            count_combat(i,PASSIVE_HIT,SEAT_PASSIVE_HIT);
             emit({Effect::SkillImpact,i,b.pos,p.pos,0,0,0,3,true,false,kit.p_damage,"ekko_passive"});
         }
     }
@@ -265,6 +271,7 @@ void Game::resolve_mage(int i, Combat& combat) {
     };
     auto& objects = current.objects[i];
     if (kit.champion == ChampionId::Ekko) {
+        if (p.e_window > t) p.e_ready = std::max(p.e_ready,t+kit.abilities[ESlot].cooldown);
         if (auto* echo = find_object(i,ObjectKind::EkkoEcho,t)) {
             echo->pos = echo->to = four_seconds_ago(i).pos;
             echo->end = t+2*c.dt();
@@ -285,7 +292,7 @@ void Game::resolve_mage(int i, Combat& combat) {
                 bool hit = can_hit(object.pos,object.radius);
                 if (hit) {
                     strike(kit.p_damage,QQSlot,false);
-                    ++stats[PASSIVE_HIT];
+                    count_combat(i,PASSIVE_HIT,SEAT_PASSIVE_HIT);
                 }
                 impact(object.pos,"hwei_signature",hit);
                 object = {};
@@ -296,8 +303,7 @@ void Game::resolve_mage(int i, Combat& combat) {
                 if (hit) {
                     const auto& spell = kit.abilities[QWSlot];
                     double missing = std::clamp(1-b.hp/hp_max(1-i,b,t),0.,1.);
-                    bool vulnerable = locked(b,t) || b.root > t || b.hp <= .40*hp_max(1-i,b,t);
-                    strike(spell.damage*(1+(vulnerable ? (spell.fraction-1)*missing : 0.)),QWSlot);
+                    strike(spell.damage*(1+(spell.fraction-1)*missing),QWSlot);
                     ++stats[Q1_HIT];
                 }
                 impact(object.pos,"hwei_qw",hit);
@@ -341,7 +347,7 @@ void Game::resolve_mage(int i, Combat& combat) {
                 object.next += .25;
                 if ((p.pos-object.pos).norm2() <= object.radius*object.radius) {
                     p.shield_end = std::max(p.shield_end,t+1.);
-                    p.shield_all = std::min(spell.damage,p.shield_all+spell.damage*.25/spell.duration);
+                    p.shield_all = std::min(spell.damage,p.shield_all+spell.damage*.5/6.);
                 }
                 break;
             }
@@ -367,7 +373,7 @@ void Game::resolve_mage(int i, Combat& combat) {
                     combat.pulled[1-i] = true;
                     combat.anchors[1-i] = object.pos;
                     combat.pull_speed[1-i] = 1800;
-                    combat.slow(1-i,spell.fraction,spell.duration);
+                    combat.slow(1-i,spell.fraction,spell.duration,true);
                 }
                 VisualEvent event{Effect::SkillImpact,i,object.pos,object.to,0,0,0,1,hit,false,0,"hwei_ee"};
                 event.cast_zone = {ZoneKind::HweiEE,object.pos,object.dir,object.to,object.pos,object.radius,0,object.inner};
@@ -448,7 +454,7 @@ void Game::resolve_mage(int i, Combat& combat) {
     if (kit.champion == ChampionId::Hwei) {
         switch (slot) {
             case QQSlot: fire(MissileKind::HweiQQ,spell.inner); break;
-            case QWSlot: area(ObjectKind::HweiQW,at,t+spell.duration,.15,spell.radius); break;
+            case QWSlot: area(ObjectKind::HweiQW,at,t+spell.delay,.15,spell.radius); break;
             case QESlot:
             case WQSlot:
                 if (auto* object = area(slot == QESlot ? ObjectKind::HweiQE : ObjectKind::HweiWQ,
@@ -457,7 +463,7 @@ void Game::resolve_mage(int i, Combat& combat) {
                     object->dir = p.cast_dir;
                 }
                 break;
-            case WWSlot: area(ObjectKind::HweiWW,at,t,spell.duration,spell.radius); break;
+            case WWSlot: break;
             case WESlot: p.w_charges = 3; p.boost_end = t+spell.duration; break;
             case EQSlot: fire(MissileKind::HweiEQ,spell.radius); break;
             case EWSlot: area(ObjectKind::HweiEW,at,t+.65,3,spell.radius); break;
@@ -478,17 +484,25 @@ void Game::resolve_mage(int i, Combat& combat) {
         if (command == E) {
             bool hit = combat.targetable(1-i) && in_cone(b.pos-p.pos,p.cast_dir,spell,enemy_radius);
             if (hit) {
+                double dist = (b.pos-p.pos).norm();
+                double new_dist = std::min(800.,dist+400.);
+                double dur = std::max(.22,(new_dist-dist)/1400.);
                 strike(spell.damage,ESlot);
-                combat.control(i,Effect::Knockback,.22);
+                b.e_hit_t = t;
+                combat.control(i,Effect::Knockback,dur);
                 combat.pulled[1-i] = true;
-                combat.anchors[1-i] = clamp(1-i,b.pos+(b.pos-p.pos).unit()*185.);
-                combat.pull_speed[1-i] = 1100.;
+                combat.anchors[1-i] = clamp(1-i,p.pos+(b.pos-p.pos).unit()*new_dist);
+                combat.pull_speed[1-i] = 1400.;
             }
+            Ability sphere_cone = spell;
+            sphere_cone.range = 800.;
             for (auto& sphere : objects) {
-                if (!sphere_is(sphere,SphereGround,t) || !in_cone(sphere.pos-p.pos,p.cast_dir,spell,sphere.radius)) continue;
-                double range = std::max(0.,1200.-(sphere.pos-p.pos).norm());
-                if (launch(i,mage_shot(MissileKind::SyndraE,sphere.pos,(sphere.pos-p.pos).unit(),
-                    range,spell.speed,spell.radius,spell.damage))) sphere = {};
+                if (!sphere_is(sphere,SphereGround,t) || !in_cone(sphere.pos-p.pos,p.cast_dir,sphere_cone,sphere.radius)) continue;
+                double range = std::min(950.,std::max(0.,1200.-(sphere.pos-p.pos).norm()));
+                auto pushed = mage_shot(MissileKind::SyndraE,sphere.pos,(sphere.pos-p.pos).unit(),
+                    range,spell.speed,spell.radius,spell.damage);
+                pushed.origin_t = t;
+                if (launch(i,pushed)) sphere = {};
             }
             VisualEvent event{Effect::SkillImpact,i,p.pos,p.pos,0,0,0,0,hit,false,0,"syndra_e"};
             event.cast_zone = {ZoneKind::SyndraE,p.pos,p.cast_dir,p.pos,p.pos+p.cast_dir*spell.range,
@@ -527,7 +541,21 @@ void Game::resolve_mage(int i, Combat& combat) {
         p.trail_to = p.pos;
         p.trail_cmd = R;
         p.trail_end = t+.35;
-        combat.heal[i] += kit.p_heal+spell.fraction*p.extra_damage;
+        double max_hp = hp_max(i,p,t);
+        double lost_frac = max_hp > 0 ? std::clamp(p.extra_damage/max_hp,0.,1.) : 0.;
+        combat.heal[i] += kit.p_heal*(1.+3.*lost_frac);
+        for (auto& object : objects) {
+            if (object.kind != ObjectKind::EkkoW || object.end <= t || !ready(object.at,t)) continue;
+            if (segment_dist2(object.pos,from,p.pos) <= object.radius*object.radius) {
+                const auto& w = kit.abilities[WSlot];
+                p.shield_all = std::max(p.shield_all,w.damage);
+                p.shield_end = std::max(p.shield_end,t+2.);
+                bool stunned = can_hit(object.pos,object.radius);
+                if (stunned) combat.control(i,Effect::Stun,w.duration);
+                impact(object.pos,"ekko_w",stunned);
+                object = {};
+            }
+        }
         bool hit = can_hit(p.pos,spell.radius);
         if (hit) strike(spell.damage,RSlot);
         emit({Effect::SkillImpact,i,p.pos,from,0,0,0,1,hit,false,spell.radius,"ekko_r"});
@@ -544,7 +572,7 @@ void Game::resolve_mage_projectiles(int i, Combat& combat) {
         auto kind = shot.kind;
         if (kind < MissileKind::HweiQQ || kind > MissileKind::EkkoQ || !ready(shot.activate,t)) continue;
         bool gear = kind == MissileKind::EkkoQ;
-        if (gear && !shot.returning && shot.left <= eps) {
+        if (gear && !shot.returning && shot.accelerated && ready(shot.expires,t)) {
             shot.returning = true;
             shot.hit = false;
             shot.left = c.radius*4;
@@ -552,6 +580,7 @@ void Game::resolve_mage_projectiles(int i, Combat& combat) {
             shot.radius = 100.;
             shot.damage = q.return_damage;
             shot.from = shot.pos;
+            shot.expires = 0;
         }
         if (kind == MissileKind::HweiEW) {
             shot.speed = std::min(hwei_ew_max_speed,kit.abilities[EWSlot].speed+(t-shot.activate)*hwei_ew_acceleration);
@@ -578,18 +607,36 @@ void Game::resolve_mage_projectiles(int i, Combat& combat) {
                 missile_names[static_cast<int>(kind)]});
         };
         if (gear) {
-            if (hit && !shot.hit) {
-                strike(shot.damage,QSlot);
-                impact(b.pos,shot.returning ? 2 : 1,true,shot.damage);
-                ++stats[Q1_HIT];
-                shot.hit = true;
-            }
-            if (shot.returning) {
+            if (!shot.accelerated && !shot.returning) {
+                if (hit && !shot.hit) {
+                    strike(shot.damage,QSlot);
+                    impact(b.pos,1,true,shot.damage);
+                    ++stats[Q1_HIT];
+                    shot.hit = true;
+                }
+                if (hit || expire) {
+                    shot.accelerated = true;
+                    shot.hit = true;
+                    shot.left = 190.;
+                    shot.speed = 190./q.duration;
+                    shot.origin_t = t;
+                    shot.expires = t+q.duration;
+                    place(i,persistent(ObjectKind::EkkoQ,next,t,shot.expires,160.));
+                }
+            } else if (!shot.returning) {
+                if (auto* field = find_object(i,ObjectKind::EkkoQ,t)) {
+                    double frac = std::clamp((t-shot.origin_t)/q.duration,0.,1.);
+                    field->pos = field->to = next;
+                    field->radius = 160.+50.*frac;
+                }
+            } else {
+                if (hit && !shot.hit) {
+                    strike(shot.damage,QSlot);
+                    impact(b.pos,2,true,shot.damage);
+                    ++stats[Q1_HIT];
+                    shot.hit = true;
+                }
                 if ((p.pos-next).norm2() <= eps || expire) shot = {};
-            } else if (hit || expire) {
-                shot.left = 0;
-                shot.activate = t+q.duration;
-                place(i,persistent(ObjectKind::EkkoQ,next,t,shot.activate,q.inner));
             }
             continue;
         }
@@ -631,8 +678,16 @@ void Game::resolve_mage_projectiles(int i, Combat& combat) {
             case MissileKind::SyndraR: {
                 bool pushed = kind == MissileKind::SyndraE;
                 if (hit) {
-                    strike(shot.damage,pushed ? ESlot : RSlot);
-                    if (pushed) combat.control(i,Effect::Stun,kit.abilities[ESlot].duration);
+                    bool wave_hit = pushed && std::abs(b.e_hit_t-shot.origin_t) <= .05;
+                    if (!wave_hit) strike(shot.damage,pushed ? ESlot : RSlot);
+                    if (pushed) {
+                        combat.control(i,Effect::Stun,kit.abilities[ESlot].duration);
+                        if (!wave_hit) {
+                            combat.pulled[1-i] = true;
+                            combat.anchors[1-i] = clamp(1-i,b.pos+shot.dir*70.);
+                            combat.pull_speed[1-i] = 1100.;
+                        }
+                    }
                 }
                 impact(next,1,hit,shot.radius);
                 if (auto* sphere = sphere_slot(current.objects[i],t))

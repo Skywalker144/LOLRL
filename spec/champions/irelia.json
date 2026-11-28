@@ -39,7 +39,7 @@
     "radius": 65,
     "pathing_radius": 35.0,
     "select_radius": 100.0,
-    "attack_leash": 0,
+    "attack_leash": 300,
     "missile_speed": 0,
     "followup_range": 0
   },
@@ -81,7 +81,7 @@
     "radius": 70,
     "damage": 70,
     "duration": 3.5,
-    "delay": 0.35
+    "delay": 0.25
   },
   "r": {
     "cooldown": 125,
@@ -104,7 +104,7 @@
     "data_dragon": "https://ddragon.leagueoflegends.com/cdn/16.23.1/data/en_US/champion/Irelia.json",
     "client_record": "https://raw.communitydragon.org/16.23/game/data/characters/irelia/irelia.bin.json",
     "arena_adaptations": [
-      "Vanguard’s Edge uses the circular boundary drawn by the arena client.",
+      "Vanguard\u2019s Edge uses the circular boundary drawn by the arena client.",
       "Defiant Dance uses a fixed 50% physical and 25% magic reduction at the configured level."
     ]
   }
