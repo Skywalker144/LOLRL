@@ -14,7 +14,7 @@ const relief = new MeshStandardMaterial({color:0x323d46,roughness:.82,metalness:
 const turf = new MeshStandardMaterial({color:0x233b2b,roughness:.96,metalness:.02});
 const ember = new MeshBasicMaterial({color:0xffb85c});
 const brass = new MeshBasicMaterial({color:0xc89b3c,transparent:true,opacity:.54,depthWrite:false});
-const etch = new MeshBasicMaterial({color:0xd8ccb4,transparent:true,opacity:.20,depthWrite:false});
+const etch = new MeshBasicMaterial({color:0xd8ccb4,transparent:true,opacity:.14,depthWrite:false});
 const floorMaterial = new MeshStandardMaterial({color:0xffffff,roughness:.82,metalness:.04,bumpScale:1.9});
 const abyss = new MeshStandardMaterial({color:new Color(0x0f1a24),roughness:1});
 const tileSize = 344, floorMargin = 63;
@@ -40,9 +40,9 @@ function paving() {
     for (let column=-1;column<=columns;column++) {
       const x = column*256+(row%2)*128, y = row*128;
       const w = 249, h = 121;
-      const baseR = 90 + Math.floor(random()*22);
-      const baseG = 97 + Math.floor(random()*20);
-      const baseB = 96 + Math.floor(random()*18);
+      const baseR = 72 + Math.floor(random()*18);
+      const baseG = 78 + Math.floor(random()*16);
+      const baseB = 79 + Math.floor(random()*15);
       const gradient = ctx.createLinearGradient(x,y,x+w,y+h);
       gradient.addColorStop(0,`rgb(${baseR+18},${baseG+19},${baseB+15})`);
       gradient.addColorStop(.45,`rgb(${baseR+4},${baseG+6},${baseB+4})`);
