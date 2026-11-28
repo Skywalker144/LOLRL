@@ -178,10 +178,12 @@ def run(args):
                               panel_seconds=round(output["panel_seconds"],2))),flush=True)
 
     def replays():
+        multi = len(spec_champions(spec)) > 2
+        replay_seed = panel_config["seed"] + (trainer.update if multi else 0)
         for label, opponent in (("selfplay",None),("script","AggressiveQE")):
             path = root/"replays"/f"{label}-{trainer.update:05d}.json"
             if not path.exists():
-                r = replay(trainer.ema,spec,seed=panel_config["seed"],device=trainer.device,opponent=opponent,
+                r = replay(trainer.ema,spec,seed=replay_seed,device=trainer.device,opponent=opponent,
                            temperature=panel_config["temperature"],bf16=cfg.bf16)
                 write_json(path,r)
 
@@ -201,6 +203,8 @@ def run(args):
                 raise FloatingPointError("Non-finite training metric")
             m["elapsed"] = wall()
             m["tactics"] = tactics(combat)
+            if trainer.last_roster is not None:
+                m["roster"] = trainer.last_roster
             append(metrics_file,m)
             print(json.dumps({k: round(m[k],5) for k in ("update","loss","value_bce","sample_s","train_s",
                                                         "cuda_peak_allocated_mib","cuda_reserved_mib") if k in m},
