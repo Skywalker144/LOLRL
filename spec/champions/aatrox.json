@@ -39,7 +39,7 @@
     "radius": 65,
     "pathing_radius": 35,
     "select_radius": 135,
-    "attack_leash": 0
+    "attack_leash": 300
   },
   "passive": {
     "extra_range": 50,
