@@ -6,12 +6,13 @@ from contextlib import nullcontext
 import numpy as np
 import torch
 
-from .arena import Batch, Duel, FIELDS, METRICS, POLICY_PREFIX_SIZES, spec_champions
+from .arena import Batch, CHAMPIONS, Duel, FIELDS, METRICS, POLICY_PREFIX_SIZES, spec_champions
 from .bots import BOTS, actions
 from .policy import Factorized, Policy, logs, reset_hidden
 from .trainer import CHECKPOINT_VERSION
 
 INDEX = {name: i for i, name in enumerate(METRICS)}
+CHAMPION_SLOTS = np.asarray([FIELDS[f"own_champion_{name}"] for name in CHAMPIONS], dtype=np.int64)
 NOOP = (0, 0, 0)
 
 
@@ -32,6 +33,8 @@ def tactics(data):
         result[f"{stage}_sweet"] = ratio(f"{stage}_sweet", f"{stage}_cast")
     result["w_hit"] = ratio("w_hit", "w_cast")
     result["w_pull"] = ratio("w_pull", "w_hit")
+    result["q_cast"] = sum(total[f"q{i}_cast"] for i in (1, 2, 3))/games
+    result["w_cast"] = total["w_cast"]/games
     result["r_time"] = ratio("r_time", "r_cast")
     result["r_hp"] = ratio("r_hp", "r_cast")
     for name in ("qe", "qflash", "e_early", "e_late", "e_defense", "e_other", "r_cast", "flash_offense",
@@ -141,8 +144,11 @@ def evaluate(model, history, ratings, spec, *, pairs, seed, device, threads=4, t
     rows = torch.arange(size, device=dev)
     side = torch.as_tensor(pair_seats, device=dev)
     turn = 0
+    ema_champions = None
     while not completed.all():
         o, m = batch.observe()
+        if ema_champions is None:
+            ema_champions = o[seat_rows, pair_seats][:, CHAMPION_SLOTS].argmax(axis=1)
         obs = torch.as_tensor(o, device=dev)
         legal = torch.as_tensor(m, device=dev)
         with amp(dev, bf16):
@@ -181,8 +187,20 @@ def evaluate(model, history, ratings, spec, *, pairs, seed, device, threads=4, t
                                outcomes=values.tolist())
         else:
             historical[name] = values.tolist()
-    return dict(bots=panel, elo=elo(historical, ratings), historical=historical, seed=seed, pairs=pairs,
-                temperature=temperature, panel_seconds=time.perf_counter()-start)
+    bot_end = len(BOTS) * len(seeds)
+    by_champion = {}
+    for name in spec_champions(spec):
+        cid = CHAMPIONS.index(name)
+        bot_mask = (ema_champions[:bot_end] == cid) if bot_end else np.zeros(0, dtype=bool)
+        hist_mask = (ema_champions[bot_end:] == cid) if size > bot_end else np.zeros(0, dtype=bool)
+        by_champion[name] = {
+            "bot_games": int(bot_mask.sum()),
+            "bot_score": float(scores[:bot_end][bot_mask].mean()) if bot_mask.any() else None,
+            "hist_games": int(hist_mask.sum()),
+            "hist_score": float(scores[bot_end:][hist_mask].mean()) if hist_mask.any() else None,
+        }
+    return dict(bots=panel, elo=elo(historical, ratings), historical=historical, by_champion=by_champion,
+                seed=seed, pairs=pairs, temperature=temperature, panel_seconds=time.perf_counter()-start)
 
 
 class Pilot:
