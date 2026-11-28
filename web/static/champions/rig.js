@@ -131,18 +131,19 @@ function constructRig(options, tint) {
         }
         root.traverse(object=>{ if (object.isMesh) object.castShadow = !ghost; });
       }
-      const stride = state==="run" ? Math.sin(11*time) : .08*Math.sin(3*time);
+      const stride = state==="run" ? Math.sin(11*time) : 0;
       const action = Math.sin(Math.PI*phase);
       const slash = (phase-.46)*2.35;
       const casting = state.startsWith("q") || state==="w" || state==="r_cast" || unit.cast===5;
       const hit = state.startsWith("attack");
-      root.position.y = options.hover + Math.sin(time*3.1)*(options.hover ? 3.7 : 1.3);
+      const floatHeight = options.hover >= 8 ? options.hover + Math.sin(time*2.2)*3 : options.hover;
+      root.position.y = floatHeight;
       root.rotation.set(unit.wall_hang ? -.31 : state==="airborne" ? .32*action : 0,0,
         state==="death" ? 1.40*phase : (unit.pull ? -.13 : 0));
-      torso.rotation.set(state==="e" ? .33 : state==="run" ? .13 : casting ? -.15*action : 0,
+      torso.rotation.set(state==="e" ? .33 : state==="run" ? .11 : casting ? -.15*action : .012*Math.sin(time*2.1),
         hit ? slash*(sequence%2===0 ? -1 : 1) : casting ? -.24*action : 0,
-        .08*stride);
-      neck.rotation.set(-.04, .08*Math.sin(time*1.9),0);
+        .05*stride);
+      neck.rotation.set(-.02, 0, 0);
       arms.forEach((arm,i)=>{
         const side = i ? 1 : -1;
         arm.rotation.set(state==="e" ? .44 : hit ? -1.22*action*(i ? 1 : .4)
