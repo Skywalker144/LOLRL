@@ -70,6 +70,7 @@ export function sampleFrames(frames,time) {
     const white = Math.max(hp,blend(past.players[i].hp,nextPast.players[i].hp,pastWeight));
     return {...p,
       pos: flash ? p.pos : vector(p.pos,q.pos,t),
+      velocity: vector(p.velocity ?? [0,0],q.velocity ?? [0,0],t),
       face:facing(p.face ?? [1,0],q.face ?? [1,0],t),
       hp, white,
       cc:ccContinues ? blend(cc,nextCC,t) : cc,
@@ -90,9 +91,15 @@ export function sampleFrames(frames,time) {
   const tethers = interpolateObjects("tethers",(x,y)=>({...x,left:blend(x.left,y.left,t),
     progress:x.progress == null || y.progress == null ? undefined : blend(x.progress,y.progress,t)}));
   const zones = interpolateObjects("zones",(x,y)=>({...x,pos:vector(x.pos,y.pos,t),
+    dir:x.dir && y.dir ? facing(x.dir,y.dir,t) : x.dir,
+    left:x.left == null || y.left == null ? x.left : blend(x.left,y.left,t),
     from:x.from && y.from ? vector(x.from,y.from,t) : x.from,
     to:x.to && y.to ? vector(x.to,y.to,t) : x.to}));
-  const objects = interpolateObjects("objects",(x,y)=>({...x,pos:vector(x.pos,y.pos,t)}));
+  const objects = interpolateObjects("objects",(x,y)=>({...x,pos:vector(x.pos,y.pos,t),
+    to:x.to && y.to ? vector(x.to,y.to,t) : x.to,
+    radius:x.radius == null || y.radius == null ? x.radius : blend(x.radius,y.radius,t),
+    activate:x.activate == null || y.activate == null ? x.activate : blend(x.activate,y.activate,t),
+    left:x.left == null || y.left == null ? x.left : blend(x.left,y.left,t)}));
   const effects = [];
   for (let k=index;k>=0 && time-frames[k].t<1.05;k--) {
     const eventFrame = frames[k], before = frames[k-1];
@@ -100,10 +107,12 @@ export function sampleFrames(frames,time) {
       const effect = {...event,age:Math.max(0,time-eventFrame.t),tick:eventFrame.tick};
       const caster = eventFrame.players[event.seat];
       if (event.type==="q_impact") effect.impactShape = caster?.impact;
-      if (event.kind==="darius_q" || event.kind==="camille_w") {
+      if (!effect.castZone && ["darius_q","darius_e","camille_w","renekton_q","akali_q","syndra_e","irelia_w"].includes(event.kind)) {
         // Cast zones vanish on the tick that resolves the skill.
         effect.castZone = before?.zones?.find(zone=>zone.seat===event.seat && zone.kind===event.kind);
-        if (event.kind==="camille_w") effect.castDirection = before?.players[event.seat]?.w_aim;
+      }
+      if (event.kind==="camille_w" && !effect.castZone?.dir) {
+        effect.castDirection = before?.players[event.seat]?.w_aim;
       }
       if (event.kind==="renekton_q") effect.ultimate = caster?.r_left>0;
       effects.push(effect);
