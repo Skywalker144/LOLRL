@@ -86,7 +86,7 @@ def render(run):
     train = rows(run/"logs"/"metrics.jsonl")
     evals = rows(run/"logs"/"evaluation.jsonl")
     folder = run/"plots"
-    fig, ax = figure(3,3,"训练诊断")
+    fig, ax = figure(3,4,"训练诊断")
     columns = (
         ("损失",(("loss","总损失"),("policy_loss","策略"),("value_bce","价值 BCE"),("aux_loss","辅助"))),
         ("锚定 KL",(("anchor_kl","实际 KL"),)),
@@ -97,9 +97,12 @@ def render(run):
         ("学习率",(("lr","AdamW"),)),
         ("阻尼系数",(("beta","锚定"),("alpha_cmd","指令"),("alpha_dir","方向"),("alpha_dist","距离"))),
         ("梯度与优势过滤",(("grad_norm","梯度范数"),("filter_retained","保留比例"))),
+        ("EMAgnet",(("magnet_ema_kl","联合 KL"),)),
+        ("特权 Critic",(("priv_value_bce","即时观测 BCE"),)),
+        ("PFSP 对手池",(("pfsp_min_wr","最低平滑胜率"),)),
     )
     for sub, (title, keys) in zip(ax,columns):
-        series(sub,title,train,keys)
+        series(sub,title,train,keys,normalized=keys[0][0] == "pfsp_min_wr")
     save(fig,folder,"dashboard.png")
 
     fig, ax = figure(1,2,"固定种子评测")
