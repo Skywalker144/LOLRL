@@ -21,8 +21,9 @@ ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT/"web"/"local_assets"/"champions"
 ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 FILE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}")
-ICON_KEYS = {"portrait","p","q","q1","q2","q3","w","e","r","f",
-             "hammer_q","hammer_w","hammer_e","hammer_r"}
+ICON_KEYS = {"portrait","p","q","q1","q2","q3","w","e","e2","r","r2","f",
+             "hammer_q","hammer_w","hammer_e","hammer_r",
+             "qq","qw","qe","wq","ww","we","eq","ew","ee","wash"}
 ICON_EXTENSIONS = ("png","webp","jpg","jpeg")
 DATA_DRAGON_IDS = {name.lower():name for name in ("Aatrox","Ahri","Camille","Darius","Jayce","Renekton")}
 CLIPS = {
