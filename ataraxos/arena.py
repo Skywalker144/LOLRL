@@ -16,6 +16,7 @@ OBS_SIZE = _arena.OBS_SIZE
 POLICY_PREFIX_SIZES = frozenset({_arena.LEGACY_OBS_SIZE, getattr(_arena, "ROSTER6_OBS_SIZE", 395), OBS_SIZE})
 FIELDS = {name: i for i, name in enumerate(_arena.OBS_NAMES)}
 METRICS = tuple(_arena.METRIC_NAMES)
+SEAT_METRICS = tuple(_arena.SEAT_METRIC_NAMES)
 
 
 class Cmd(IntEnum):
