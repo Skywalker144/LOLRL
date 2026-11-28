@@ -3,3 +3,4 @@ __pycache__/
 *.so
 runs/
 .deps/
+web/local_assets/
