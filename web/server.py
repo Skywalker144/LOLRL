@@ -2,10 +2,13 @@
 import argparse
 import asyncio
 from collections import OrderedDict, deque
+from copy import deepcopy
 import json
 import math
 import os
 from pathlib import Path
+from pickle import UnpicklingError
+import re
 import secrets
 import time
 from urllib.parse import urlsplit
@@ -13,17 +16,44 @@ from urllib.parse import urlsplit
 from aiohttp import WSMsgType, web
 import torch
 
-from ataraxos.arena import Cmd, Duel, ROOT, SPEC, load_spec
+from ataraxos.arena import CHAMPIONS, Cmd, Duel, ROOT, SPEC, load_champion, load_spec, spec_champions
 from ataraxos.artifacts import write_json
 from ataraxos.bots import BOTS, actions
 from ataraxos.evaluation import NOOP, Pilot, load_model
 
 STATIC = Path(__file__).resolve().parent / "static"
+LOCAL_ASSETS = STATIC.parent / "local_assets"
+ASSET_TYPES = {".glb", ".json", ".png", ".jpg", ".jpeg", ".webp"}
+CHAMPION_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+ICON_EXTENSIONS = (".png", ".webp", ".jpg", ".jpeg")
+CHAMPION_ICONS = ("portrait", "p", "q", "q1", "q2", "q3", "w", "e", "e2", "r", "r2", "f",
+                  "hammer_q", "hammer_w", "hammer_e", "hammer_r",
+                  "qq", "qw", "qe", "wq", "ww", "we", "eq", "ew", "ee", "wash")
+FIGHTERS = {
+    "aatrox": ("亚托克斯", "Aatrox", "用三段斩击控制距离，配合位移命中剑锋。"),
+    "darius": ("德莱厄斯", "Darius", "用拉拽与外圈挥斧控制间距，叠加出血后斩杀。"),
+    "renekton": ("雷克顿", "Renekton", "以两段突进拉扯，积攒怒气强化技能。"),
+    "camille": ("卡蜜尔", "Camille", "用钩索改变入场角度，蓄力打出真实伤害并限制对手走位。"),
+    "ahri": ("阿狸", "Ahri", "用魅惑创造输出窗口，借突进调整宝珠回程路线。"),
+    "jayce": ("杰斯", "Jayce", "用炮形态远程消耗，切换锤形态跃击和击退对手。"),
+    "akali": ("阿卡丽", "Akali", "用霞阵掩护走位，穿过潜龙印边缘强化普攻。"),
+    "hwei": ("异画师", "Hwei", "选择画册后组合按键，根据距离使用伤害、支援或控制。"),
+    "syndra": ("辛德拉", "Syndra", "布置暗黑法球，用击退推动法球或集中火力。"),
+    "irelia": ("艾瑞莉娅", "Irelia", "叠加热诚，并用标记刷新利刃冲击。"),
+    "ekko": ("艾克", "Ekko", "以多段命中触发共振，用时空断裂回到先前位置。"),
+    "talon": ("泰隆", "Talon", "用往返飞刀叠加伤口，借环形墙调整进场角度。"),
+    "zed": ("劫", "Zed", "摆放影分身复刻攻击，并用死亡印记收尾。"),
+}
 HUMAN = {name: int(cmd) for name, cmd in {
     "move": Cmd.MOVE, "attack": Cmd.CHASE, "stop": Cmd.STOP, "q": Cmd.Q, "w": Cmd.W,
     "e": Cmd.E, "r": Cmd.R, "flash": Cmd.FLASH, "attack_move": Cmd.ATTACK_MOVE,
 }.items()}
 MOVEMENT = (Cmd.MOVE, Cmd.CHASE, Cmd.STOP, Cmd.ATTACK_MOVE)
+
+
+async def revalidate_frontend(request, response):
+    if request.path == "/" or request.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache"
 
 
 class Catalogue:
@@ -32,6 +62,7 @@ class Catalogue:
         self.root = Path(root).resolve()
         self.device = torch.device(device)
         self.cache = OrderedDict()
+        self.metadata = {}
 
     def files(self, pattern, replay=False):
         found = {}
@@ -44,26 +75,90 @@ class Catalogue:
         return dict(sorted(found.items(), key=lambda row: row[1].stat().st_mtime_ns, reverse=True))
 
     def overview(self):
-        opponents = [dict(id=f"bot/{name}", name=name, kind="script") for name in BOTS]
-        opponents += [dict(id=p, name=p, kind="checkpoint") for p in self.files("*.pt")]
-        return dict(opponents=opponents, replays=list(self.files("*.json", True)))
+        opponents = [dict(id=f"bot/{name}", name=name, kind="script", champions=CHAMPIONS) for name in BOTS]
+        previous = self.metadata
+        metadata = {}
+        for key, path in self.files("*.pt").items():
+            try:
+                token = self.cache_key(path)
+                if token in previous:
+                    champions = previous[token]
+                else:
+                    state = self.read_state(path)
+                    champions = self.model_champions(state)
+                metadata[token] = champions
+                opponents.append(dict(id=key, name=key, kind="checkpoint", champions=champions))
+            except (ValueError, TypeError, KeyError, RuntimeError, OSError, EOFError, UnpicklingError):
+                continue
+        self.metadata = metadata
+        champions = [dict(id=key, name=FIGHTERS[key][0], name_en=FIGHTERS[key][1], description=FIGHTERS[key][2])
+                     for key in CHAMPIONS]
+        return dict(champions=champions, opponents=opponents, replays=list(self.files("*.json", True)))
+
+    @staticmethod
+    def cache_key(path):
+        stat = path.stat()
+        return path, stat.st_mtime_ns, stat.st_size
+
+    @staticmethod
+    def read_state(path):
+        try:
+            return torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+        except RuntimeError as err:
+            if "mmap can only be used" not in str(err):
+                raise
+            return torch.load(path, map_location="cpu", weights_only=True)
+
+    @staticmethod
+    def model_champions(state):
+        if not isinstance(state, dict) or "ema" not in state or "spec" not in state:
+            raise ValueError("未找到可部署的策略权重")
+        from_spec = list(dict.fromkeys(spec_champions(state["spec"])))
+        champions = list(state.get("champions", from_spec))
+        if not champions or set(champions) != set(from_spec) or any(c not in CHAMPIONS for c in champions):
+            raise ValueError("检查点英雄列表与竞技场规则不一致")
+        return champions
 
     def read_model(self, path):
-        state = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-        return load_model(state, self.device), state["spec"], state["config"]["bf16"]
+        state = self.read_state(path)
+        return load_model(state, self.device), state["spec"], state["config"].get("bf16", False), self.model_champions(state)
 
     async def rival(self, key):
         if key in {f"bot/{name}" for name in BOTS}:
-            return key.split("/", 1)[1], load_spec(self.spec_path), False
+            return key.split("/", 1)[1], load_spec(self.spec_path), False, CHAMPIONS
         path = self.files("*.pt").get(key)
         if path is None:
             raise ValueError("找不到该检查点")
-        token = (path, path.stat().st_mtime_ns)
+        token = self.cache_key(path)
         if token not in self.cache:
             self.cache[token] = await asyncio.to_thread(self.read_model, path)
             while len(self.cache) > 6:
                 self.cache.popitem(last=False)
         return self.cache[token]
+
+    def matchup(self, spec, allowed, own, enemy):
+        config = spec if isinstance(spec, dict) else spec[0]
+        if own is None:
+            own = "aatrox"
+        if enemy is None:
+            enemy = "aatrox" if "aatrox" in allowed else allowed[0]
+        if own not in CHAMPIONS or enemy not in CHAMPIONS:
+            raise ValueError("未知的英雄")
+        if enemy not in allowed:
+            raise ValueError("所选检查点未训练此英雄")
+        pool = [spec] if isinstance(spec, dict) else spec
+        by_id = {item.get("champion", "aatrox"): item for item in pool}
+        arena = config["arena"]
+
+        def seat(champion):
+            if champion in by_id:
+                result = deepcopy(by_id[champion])
+                result["arena"].update(arena)
+                return result
+            return load_champion(champion, **arena)
+
+        result = seat(own)
+        return result if own == enemy else (result, seat(enemy))
 
 
 def number(value, low, high):
@@ -75,7 +170,7 @@ def number(value, low, high):
 
 class Match:
     def __init__(self, spec, rival, device, seed, temperature, speed, bf16, label):
-        self.spec = spec
+        self.spec = spec if isinstance(spec, dict) else spec[0]
         self.seed = seed
         self.speed = speed
         self.rival = rival
@@ -116,18 +211,74 @@ class Match:
         return frame
 
     def recording(self):
-        return dict(version=1, mode="human", patch=self.spec["patch"], hz=self.spec["arena"]["hz"],
-                    seed=self.seed, participants=["玩家", self.label], frames=list(self.frames))
+        return dict(version=1, mode="human", patch=self.spec.get("patch"), hz=self.spec["arena"]["hz"],
+                    seed=self.seed, participants=["玩家", self.label],
+                    champions=[player["champion"] for player in self.frames[0]["players"]], frames=list(self.frames))
 
 
-def create_app(root, device, spec_path=SPEC):
+def create_app(root, device, spec_path=SPEC, assets=LOCAL_ASSETS):
     catalog = Catalogue(root, device, spec_path)
+    assets = Path(assets).resolve()
+
+    def asset_file(relative):
+        parts = Path(relative).parts
+        if not parts or any(part.startswith(".") for part in parts):
+            return None
+        path = (assets / relative).resolve()
+        if (path.is_relative_to(assets) and path.suffix.lower() in ASSET_TYPES and path.is_file()):
+            return path
 
     async def index(request):
         return web.FileResponse(STATIC / "index.html")
 
+    async def get_asset(request):
+        path = asset_file(request.match_info["path"])
+        if path is None:
+            raise web.HTTPNotFound()
+        return web.FileResponse(path, headers={"X-Content-Type-Options": "nosniff"})
+
+    async def champion_assets(request):
+        champion = request.match_info["id"]
+        if not CHAMPION_ID.fullmatch(champion):
+            return web.json_response({"available": False})
+        base = f"champions/{champion}"
+        path = asset_file(f"{base}/manifest.json")
+        try:
+            manifest = json.loads(path.read_text(encoding="utf-8")) if path else {}
+        except (OSError, ValueError):
+            manifest = {}
+        if not isinstance(manifest, dict):
+            manifest = {}
+        icons = {}
+        for key in CHAMPION_ICONS:
+            for suffix in ICON_EXTENSIONS:
+                relative = f"{base}/{key}{suffix}"
+                if asset_file(relative):
+                    icons[key] = f"/assets/{relative}"
+                    break
+        overrides = manifest.get("icons")
+        if isinstance(overrides, dict):
+            for key, name in overrides.items():
+                if (isinstance(name, str) and re.fullmatch(r"[\w.-]+\.(png|jpe?g|webp)", name, re.ASCII)
+                        and asset_file(f"{base}/{name}")):
+                    icons[key] = f"/assets/{base}/{name}"
+        model = f"/assets/{base}/model.glb" if asset_file(f"{base}/model.glb") else None
+        return web.json_response({"available": bool(model or icons), "model": model, "icons": icons,
+                                  "animations": manifest.get("animations"), "transform": manifest.get("transform"),
+                                  "hiddenSubmeshes": manifest.get("hiddenSubmeshes")})
+
+    async def arena_assets(request):
+        maps = {}
+        for name in ("floor", "floor_normal", "floor_roughness"):
+            for extension in (".webp", ".png", ".jpg"):
+                path = f"arena/{name}{extension}"
+                if asset_file(path):
+                    maps[name] = f"/assets/{path}"
+                    break
+        return web.json_response(maps)
+
     async def list_files(request):
-        return web.json_response(catalog.overview())
+        return web.json_response(await asyncio.to_thread(catalog.overview))
 
     async def get_replay(request):
         path = catalog.files("*.json", True).get(request.query.get("id"))
@@ -164,16 +315,18 @@ def create_app(root, device, spec_path=SPEC):
                 mode = data["type"]
                 if mode == "start":
                     key = data.get("opponent", "bot/AggressiveQE")
-                    model, spec, bf16 = await catalog.rival(key)
+                    model, spec, bf16, champions = await catalog.rival(key)
+                    spec = catalog.matchup(spec, champions, data.get("player_champion"), data.get("opponent_champion"))
                     temperature = number(data.get("temperature", .7), 0, 2)
                     speed = number(data.get("speed", 1), .5, 1)
                     seed = int(data["seed"]) if "seed" in data else secrets.randbits(32)
                     if not 0 <= seed < 2**32:
                         raise ValueError("种子超出范围")
                     match = Match(spec, model, catalog.device, seed, temperature, speed, bf16, key)
-                    deadline = time.monotonic() + 1/(speed*spec["arena"]["hz"])
+                    arena = match.spec["arena"]
+                    deadline = time.monotonic() + 1/(speed*arena["hz"])
                     await ws.send_json({"type": "start", "frame": match.frames[0], "seed": seed,
-                                        "delay_ms": round(1000*spec["arena"]["delay_ticks"]/spec["arena"]["hz"])})
+                                        "delay_ms": round(1000*arena["delay_ticks"]/arena["hz"])})
                 elif mode == "input" and live:
                     match.queue_input(data)
                 elif mode == "save" and match:
@@ -182,14 +335,18 @@ def create_app(root, device, spec_path=SPEC):
                     await ws.send_json({"type": "saved", "id": name})
                 else:
                     raise ValueError("当前没有可操作的对局")
-            except (ValueError, TypeError, KeyError, RuntimeError, OSError) as err:
+            except (ValueError, TypeError, KeyError, RuntimeError, OSError, EOFError, UnpicklingError) as err:
                 await ws.send_json({"type": "error", "message": str(err)})
         return ws
 
     app = web.Application()
+    app.on_response_prepare.append(revalidate_frontend)
     app.router.add_get("/", index)
     app.router.add_get("/api/catalog", list_files)
     app.router.add_get("/api/replay", get_replay)
+    app.router.add_get("/api/champion-assets/{id}", champion_assets)
+    app.router.add_get("/api/arena-assets", arena_assets)
+    app.router.add_get("/assets/{path:.+}", get_asset)
     app.router.add_get("/ws", socket)
     app.router.add_static("/static", STATIC)
     return app
@@ -202,9 +359,10 @@ def main():
     p.add_argument("--device", default=os.getenv("DEVICE", "cpu"))
     p.add_argument("--runs", default=os.getenv("RUNS_DIR", str(ROOT/"runs")))
     p.add_argument("--spec", type=Path, default=Path(os.getenv("ARENA_SPEC", str(SPEC))))
+    p.add_argument("--assets", type=Path, default=LOCAL_ASSETS)
     args = p.parse_args()
     torch.set_num_threads(1)
-    web.run_app(create_app(args.runs,args.device,args.spec), host=args.host, port=args.port, access_log=None)
+    web.run_app(create_app(args.runs,args.device,args.spec,args.assets), host=args.host, port=args.port, access_log=None)
 
 
 if __name__ == "__main__":
