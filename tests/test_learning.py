@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import torch
 
-from ataraxos.arena import Batch, CHAMPIONS, FIELDS, OBS_SIZE, ROOT, load_champion, load_spec
+from ataraxos.arena import Batch, CHAMPIONS, Cmd, FIELDS, METRICS, OBS_SIZE, ROOT, SEAT_METRICS, load_champion, load_spec
 from ataraxos.artifacts import rows, save
 from ataraxos.bots import BOTS, actions
 from ataraxos.evaluation import evaluate, load_model, paired_openings, replay, wilson
@@ -273,6 +273,67 @@ def test_cross_champion_training_step():
     payload = trainer.policy_payload()
     assert payload["champions"] == ["ahri", "jayce"] and payload["obs_size"] == OBS_SIZE
     assert "critic" not in payload and "magnet" not in payload
+
+
+def test_seat_spell_counts_survive_checkpoint_and_reset():
+    spec = load_spec(limit=2)
+    batch = Batch(spec, 1, mirror=False)
+    noop = np.zeros((1, 2, 3), dtype=np.int32)
+    cast = noop.copy()
+    cast[0, 0, 0] = Cmd.Q
+    done, _, _, seats = batch.advance(cast, seat_stats=True)
+    assert not done[0] and not seats.any()
+
+    resumed = Batch(spec, 1, mirror=False)
+    resumed.restore(batch.state())
+    cast = noop.copy()
+    cast[0, 1, 0] = Cmd.W
+    resumed.advance(cast)
+    for _ in range(12):
+        resumed.advance(noop)
+    cast = noop.copy()
+    cast[0, 0, 0] = Cmd.R
+    resumed.advance(cast)
+    for _ in range(20):
+        done, _, totals, seats = resumed.advance(noop, seat_stats=True)
+        if done[0]:
+            break
+    assert done[0]
+    np.testing.assert_array_equal(seats[0, :, SEAT_METRICS.index("q_cast")], [1, 0])
+    np.testing.assert_array_equal(seats[0, :, SEAT_METRICS.index("w_cast")], [0, 1])
+    np.testing.assert_array_equal(seats[0, :, SEAT_METRICS.index("r_cast")], [1, 0])
+    assert totals[0, METRICS.index("q1_cast")] == 1
+    assert totals[0, METRICS.index("w_cast")] == 1
+    assert totals[0, METRICS.index("r_cast")] == 1
+    for _ in range(35):
+        done, _, _, seats = resumed.advance(noop, seat_stats=True)
+        if done[0]:
+            break
+    assert done[0]
+    assert not seats[0, :, :SEAT_METRICS.index("complete")].any()
+
+
+def test_roster_attributes_attack_and_kill_to_the_acting_champion(monkeypatch):
+    cfg = Recipe(envs=1, width=12, critic_width=10, threads=1, chunk=4, chunks=2, minibatch=4)
+    arena = {"spawn_min": 140, "spawn_max": 140, "limit": 2}
+    specs = [load_spec(**arena), load_champion("darius", **arena)]
+    specs[1]["stats"].update(hp=40, hp_growth=0, armor=0, armor_growth=0)
+    trainer = Trainer(cfg, specs, "cpu", 123)
+    obs, _ = trainer.batch.observe()
+    aatrox = int(obs[0, :, FIELDS["own_champion_aatrox"]].argmax())
+    attack = torch.zeros((2, 3), dtype=torch.int32)
+    attack[aatrox, 0] = Cmd.ATTACK
+    orders = itertools.chain([attack], itertools.repeat(torch.zeros_like(attack)))
+    monkeypatch.setattr(trainer.policy, "sample", lambda *args: next(orders))
+
+    rollout = trainer.collect()
+    winners = rollout.roster["champions"]["aatrox"]
+    losers = rollout.roster["champions"]["darius"]
+    assert (winners["aa_hits"], winners["passive_hits"], winners["kills"]) == (1, 1, 1)
+    assert (losers["aa_hits"], losers["passive_hits"], losers["kills"]) == (0, 0, 0)
+    assert winners["combat_games"] == losers["combat_games"] == 1
+    assert rollout.tactics[0, METRICS.index("aa_hit")] == 1
+    assert rollout.tactics[0, METRICS.index("kill")] == 1
 
 
 def test_full_roster_training_and_public_bots():
