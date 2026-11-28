@@ -1,4 +1,5 @@
 import {placeholder} from "./placeholder.js";
+import {abilityIcon} from "./ability-icons.js";
 import {column,gem} from "./rig.js";
 
 export const hwei = placeholder("hwei","异画师","Hwei",
@@ -9,9 +10,15 @@ export const hwei = placeholder("hwei","异画师","Hwei",
   }});
 
 export const subjectNames = [null,"主题：灾","主题：靖","主题：悚"];
-const spellNames = [["没骨火","攒聚雷","连皴山"],["飞染","渲浓","宿墨"],["阴沉变意","滞涩幽瞳","双钩血喉"]];
-export const subjects = [hwei.abilities,...spellNames.map(([Q,W,E])=>({
+const spellDefs = [
+  [["没骨火","QQ"],["攒聚雷","QW"],["连皴山","QE"]],
+  [["飞染","WQ"],["渲浓","WW"],["宿墨","WE"]],
+  [["阴沉变意","EQ"],["滞涩幽瞳","EW"],["双钩血喉","EE"]],
+];
+export const subjects = [hwei.abilities,...spellDefs.map(([q,w,e])=>({
   ...hwei.abilities,
-  Q:{...hwei.abilities.Q,label:Q}, W:{...hwei.abilities.W,label:W}, E:{...hwei.abilities.E,label:E},
-  R:{...hwei.abilities.R,label:"笔洗"},
+  Q:{...hwei.abilities.Q,label:q[0],icons:[abilityIcon("hwei",q[1]) ?? hwei.abilities.Q.icons[0]]},
+  W:{...hwei.abilities.W,label:w[0],icons:[abilityIcon("hwei",w[1]) ?? hwei.abilities.W.icons[0]]},
+  E:{...hwei.abilities.E,label:e[0],icons:[abilityIcon("hwei",e[1]) ?? hwei.abilities.E.icons[0]]},
+  R:{...hwei.abilities.R,label:"笔洗",icons:[abilityIcon("hwei","WASH") ?? hwei.abilities.R.icons[0]]},
 }))];
