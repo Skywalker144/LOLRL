@@ -1,48 +1,55 @@
+import {attackRangeDetails,bodyRadius} from "./controls.js";
+import {jumpHeight} from "./animation.js";
+
 const TAU = Math.PI*2;
+const GROUND_HEIGHT = 1.25;
 const WARM = "#fa7f62", GOLD = "#ffd394", BLOOD = "#bd4567", PALE = "#e5eafc";
 const GREEN = "#94f5aa", MAGIC = "#e381da";
 const at = (a,b,t)=>a.map((v,i)=>v+(b[i]-v)*t);
 const add = (p,x,y,z=0)=>[p[0]+x,p[1]+y,z];
 const polar = (p,r,a,z=0)=>add(p,Math.cos(a)*r,Math.sin(a)*r,z);
 
-export function circlePoints(center,r,steps=48,z=0) {
+export function circlePoints(center,r,steps=48,z=3.1) {
   return Array.from({length:steps},(_,i)=>polar(center,r,i*TAU/steps,z));
 }
 
-export function warning(g,shape,charge,impact=false) {
-  const poly = shape.poly ?? circlePoints(shape.center,shape.radius);
-  const sweet = shape.sweet ?? circlePoints(shape.center,shape.sweet_radius);
+export function warning(g,shape,charge,{blood,warm,gold},impact=false) {
+  const ground = p=>[p[0],p[1],GROUND_HEIGHT];
+  const poly = shape.poly?.map(ground) ?? circlePoints(shape.center,shape.radius,96,GROUND_HEIGHT);
+  const sweet = shape.sweet?.map(ground) ?? (shape.center
+    ? circlePoints(shape.center,shape.sweet_radius,96,GROUND_HEIGHT) : poly);
   if(impact) {
-    g.surface(poly,"#a74a60",WARM,.21,1.75);
+    g.surface(poly,blood,null,.24*charge);
+    g.surface(sweet,warm,null,.19*charge);
+    g.boundary(poly,warm,.76*charge,3);
+    g.boundary(sweet,gold,.60*charge,2.4);
     return;
   }
-  g.surface(poly,"#6d243d",BLOOD,.25,1);
-  g.surface(sweet,"#ae3a54",WARM,.24+.38*charge,1.35);
-  if(shape.poly) {
-    const [a,b,c,d]=poly;
-    g.surface([a,at(a,b,charge),at(d,c,charge),d],"#ea5663",null,.20+.16*charge);
-    for(let i=0;i<poly.length;i++) {
-      const p=poly[i], q=poly[(i+1)%poly.length];
-      for (let j=1;j<8;j++) g.segment(at(p,q,(j-.28)/8),at(p,q,j/8),GOLD,.42,1);
-    }
-  } else g.surface(circlePoints(shape.center,shape.radius*Math.sqrt(charge)),WARM,null,.28);
-  g.stroke(poly,"#e9727c",.65,1.45);
+  g.surface(poly,"#6d243d",null,.25);
+  g.surface(sweet,blood,null,.24+.38*charge);
+  g.sweep(poly,charge,warm,shape.center && ground(shape.center));
+  g.boundary(poly,warm,.74,2.4);
+  g.boundary(sweet,gold,.56,1.8);
 }
 
-export function drawTether(g,chain,target) {
-  const t = chain.progress ?? (1-chain.left/1.5);
-  g.surface(chain.poly,"#6a2846","#e2687e",.25+.21*t,1.3);
-  const inner = chain.poly.map(p=>at(p,chain.anchor,t*.32));
-  g.stroke(inner,"#ef866e",.38+.34*t,1,true,[4,5]);
-  for(const point of chain.poly) {
-    g.surface(circlePoints(point,16,6),"#652d44",WARM,.72);
-    g.segment(point,add(point,0,0,38),GOLD,.72,1.4);
-  }
+export function drawTether(g,chain,target,{blood:BLOOD,warm:WARM,gold:GOLD}) {
+  const t = Math.min(1,Math.max(0,chain.progress ?? (1-chain.left/1.5)));
+  const poly = chain.poly.map(point=>add(point,0,0,GROUND_HEIGHT));
+  g.surface(poly,"#6a2846",null,.25+.21*t);
+  g.boundary(poly,"#e2687e",.9,2);
+  const inner = poly.map(p=>at(p,add(chain.anchor,0,0,GROUND_HEIGHT),.035+t*.30));
+  g.boundary(inner,"#ef866e",.38+.34*t,1);
   const mid = at(chain.anchor,target,.5);
   g.segment(add(chain.anchor,0,0,8),add(mid,0,0,26*(1-t)),BLOOD,.75,3+t);
-  g.segment(add(mid,0,0,26*(1-t)),add(target,0,0,30),WARM,.67+t*.28,2);
+  g.segment(add(mid,0,0,26*(1-t)),add(target,0,0,30),WARM,.67+t*.28,3);
+  const length = Math.hypot(target[0]-chain.anchor[0],target[1]-chain.anchor[1]);
+  for (let i=0;i<Math.min(25,length/19);i++) {
+    const p = at(chain.anchor,target,(i+.5)*19/length);
+    const offset = 9*(i%2 ? 1 : -1);
+    g.stroke([add(p,-7,0,20),add(p,0,offset,31),add(p,7,0,20),add(p,0,-offset,11)],GOLD,.83,2.9);
+  }
 }
-export function drawMissile(g,m) {
+export function drawMissile(g,m,{blood:BLOOD,warm:WARM,gold:GOLD,pale:PALE}) {
   const [x,y]=m.pos, [dx,dy]=m.dir;
   const point = (a,b,z=22)=>[x+dx*a-dy*b,y+dy*a+dx*b,z];
   for(let j=4;j>=0;j--) {
@@ -69,18 +76,10 @@ function rootStar(g,pos,t) {
   g.surface(points,GOLD,PALE,(1-t)**1.5,2);
   spark(g,pos,t,GOLD,13,.9,170);
 }
-function crack(g,pos,t,phase) {
-  for(let i=0;i<10;i++) {
-    const a = i*.628+phase;
-    const p = polar(pos,47,a), q=polar(pos,124+i*8,a+.13);
-    g.segment(pos,p,"#682f44",(1-t)*.65,3.6);
-    g.segment(p,q,WARM,(1-t)*.45,1.4);
-  }
-}
-
-export function drawEffects(g,frame) {
+export function drawEffects(g,frame,styles,concealedSeat=null) {
   for(const e of frame.effects) {
     const age=e.age, phase=e.tick*.71, pos=e.pos;
+    const {blood:BLOOD,warm:WARM,gold:GOLD,pale:PALE} = styles[e.seat];
     if(e.type==="flash_cast" && age<.48) {
       rootStar(g,e.from,age/.48);
       rootStar(g,e.to,age/.48);
@@ -89,8 +88,11 @@ export function drawEffects(g,frame) {
       const t=age/.38;
       for(let i=0;i<3;i++) {
         const p=at(e.from,e.to,Math.max(0,t-i*.16));
-        g.surface(circlePoints(p,(42-i*6)*(1+t*.25),8,12+i*6),"#b24d73",WARM,.24*(1-t));
-        g.segment(add(p,0,0,45+i*9),add(e.to,0,0,25),BLOOD,.35*(1-t),2+i);
+        const alpha = .39*(1-t)*(1-i*.18);
+        for (const [height,width] of [[31,30],[63,37],[103,24]]) {
+          g.dot(add(p,0,0,height),BLOOD,width,alpha);
+        }
+        g.segment(add(p,0,0,46+i*9),add(e.to,0,0,26),WARM,.45*(1-t),4+i);
       }
     }
     if(e.type==="r_cast" && age<.72) {
@@ -99,16 +101,12 @@ export function drawEffects(g,frame) {
       spark(g,pos,age/.72,WARM,18,phase,235);
     }
     if(e.type==="q_impact" && age<.65) {
-      const t=age/.65;
-      crack(g,pos,t,phase);
-      ring(g,pos,e.stage===3?244:155,t,BLOOD,3.6);
-      if(e.sweet) ring(g,pos,113,t,GOLD,3);
-      spark(g,pos,t,e.sweet?GOLD:WARM,e.sweet?18:10,phase,167);
+      if (e.impactShape && age<.28) warning(g,e.impactShape,1-age/.28,styles[e.seat],true);
+      if (e.sweet && e.hit && 1-e.seat!==concealedSeat) airborne(g,e,frame,GOLD,PALE);
     }
     if(["w_hit","w_escape","w_pull"].includes(e.type) && age<.52) {
       const t=age/.52;
-      ring(g,pos,e.type==="w_escape"?83:127,t,e.type==="w_escape"?GOLD:BLOOD,2.6);
-      spark(g,pos,t,e.type==="w_escape"?GOLD:WARM,13,phase,126);
+      spark(g,pos,t,e.type==="w_escape"?GOLD:WARM,10,phase,52);
       if(e.type==="w_pull") {
         g.segment(add(pos,0,0,22),add(e.to,0,0,18),BLOOD,(1-t)*.65,8*(1-t)+1);
         g.segment(add(pos,0,0,22),add(e.to,0,0,18),WARM,(1-t)*.82,1.6);
@@ -118,52 +116,138 @@ export function drawEffects(g,frame) {
       const t=age/.57, mid=at(e.from,e.target,.72);
       g.segment(add(e.from,0,0,54),add(e.target,0,0,36),BLOOD,(1-t)*.65,16*(1-t)+2);
       g.segment(add(mid,0,0,63),add(e.target,0,0,43),PALE,(1-t)*.73,2.6);
-      ring(g,pos,154,t,BLOOD,4.8);
-      spark(g,pos,t,WARM,20,phase,147);
+      spark(g,pos,t,WARM,16,phase,60);
       if(e.passive_heal>0) {
         for(let i=0;i<9;i++) {
           const u=Math.max(0,(t-i*.024)/(1-i*.024));
           const p=at(e.target,e.from,u);
           const q=add(p,Math.sin(i*1.5)*36*Math.sin(u*Math.PI),0,48+65*Math.sin(u*Math.PI));
-          g.dot(q,GREEN,2.4+(i%3),1-u);
+          g.dot(q,GREEN,7+(i%3)*4,1-u);
         }
       }
     }
-    if(e.type==="aa_hit" && age<.35) spark(g,pos,age/.35,GOLD,11,phase,117);
-  }
-  for(const p of frame.players) {
-    const swing=p.aa_swing;
-    if(!swing || swing.empowered || frame.t-swing.start>.21) continue;
-    const t=(frame.t-swing.start)/.21;
-    const angle=Math.atan2(swing.dir[1],swing.dir[0])+.93-1.6*t;
-    const arc=Array.from({length:15},(_,i)=>polar(p.pos,138,t*.29+angle+i*.085,55+17*Math.sin(i*.22)));
-    for(let i=1;i<arc.length;i++) {
-      g.segment(arc[i-1],arc[i],BLOOD,(1-t)*(i/arc.length),8);
-      g.segment(arc[i-1],arc[i],PALE,(1-t)*(i/arc.length),2.4);
+    if(e.type==="aa_hit" && age<.35) {
+      const t=age/.35;
+      spark(g,pos,t,GOLD,12,phase,55);
+      g.dot(add(pos,0,0,70),PALE,38*(1-t),1-t);
+      for (const direction of [-1,1])
+        g.segment(add(pos,-20,-8*direction,70-25*direction),
+          add(pos,22,8*direction,70+25*direction),PALE,(1-t)**3,4.5);
+    }
+    if (e.type==="heal" && age<.48) {
+      const t=age/.48;
+      ring(g,pos,94,t,GREEN,4);
+      for (let i=0;i<8;i++) {
+        const p=polar(pos,53*(1-t),i*TAU/8+timeAngle(t),26+t*(106+i*5));
+        g.dot(p,GREEN,10,(1-t)*.83);
+      }
     }
   }
+  for (const [i,p] of frame.players.entries()) {
+    if (i===concealedSeat || p.attack_range_base>=400) continue;
+    let swing = p.aa_swing;
+    if (!swing) {
+      const hit = frame.effects.find(e=>e.seat===i && ["aa_hit","passive_hit"].includes(e.type));
+      if (hit?.target) {
+        const origin = hit.from ?? p.pos;
+        swing = {start:frame.t-hit.age,empowered:hit.type==="passive_hit",target:hit.target,origin,
+          dir:[hit.target[0]-origin[0],hit.target[1]-origin[1]]};
+      }
+    }
+    if (!swing) continue;
+    const life = swing.empowered ? .29 : .22;
+    const age = frame.t-swing.start;
+    if (age<0 || age>life) continue;
+    slash(g,p,frame.players[1-i],swing,age/life,styles[i]);
+  }
+}
+
+function timeAngle(t) { return t*Math.PI*1.5; }
+
+function airborne(g,event,frame,gold,pale) {
+  const target = frame.players[1-event.seat];
+  const duration = frame.timings?.cc ?? .25;
+  const height = jumpHeight(target,duration);
+  if (target.cc>0 && event.age<duration) {
+    const alpha = Math.max(.15,1-event.age/duration);
+    for (let ring=0;ring<3;ring++) {
+      const points = Array.from({length:29},(_,i)=>
+        polar(target.pos,58+ring*10,i*TAU/28+event.age*27+ring*1.8,
+          23+height*.74+ring*23+i*.63));
+      g.stroke(points,ring===0?gold:pale,alpha*.76,4-ring*.7,false);
+    }
+    for (let i=0;i<13;i++) {
+      const a=i*TAU/13, r=41+i%4*16;
+      g.segment(polar(target.pos,r,a,12+height*.18),polar(target.pos,r-6,a,44+height*.87),pale,alpha*.72,2.7);
+    }
+  } else if (event.age>=duration && event.age<duration+.26) {
+    const t=(event.age-duration)/.26;
+    for (let i=0;i<13;i++)
+      g.dot(polar(target.pos,30+t*72,i*TAU/13+1,9+t*25),"#c3afa3",11+t*24,(1-t)**2*.48);
+  }
+}
+
+function slash(g,p,other,swing,t,{blood,pale}) {
+  const forward = Math.atan2(swing.dir[1],swing.dir[0]);
+  const sign = p.attackSequence%2===0 ? 1 : -1;
+  const origin = swing.origin ?? p.pos;
+  const details = attackRangeDetails(p,other);
+  const aatrox = !p.champion || p.champion==="aatrox";
+  const measured = swing.reach ?? details.radius;
+  const reach = !aatrox ? measured : !swing.empowered ? details.baseRadius
+    : measured>details.baseRadius ? measured : details.baseRadius+50;
+  const contact = Math.hypot(swing.target[0]-origin[0],swing.target[1]-origin[1])-bodyRadius(other);
+  const range = Math.min(reach,contact);
+  if (!(range>0)) return;
+  const outer=[],inner=[];
+  for (let i=0;i<=24;i++) {
+    const u = i/24;
+    const width = Math.sin(u*Math.PI)**.74*Math.min(range,swing.empowered?86:55);
+    if (swing.empowered) {
+      const tilt = -.53+u*1.48+t*.54;
+      const point = angle=>polar(origin,Math.cos(angle)*range,forward,91+Math.sin(angle)*range*.65);
+      outer.push(point(tilt));
+      inner.push(polar(origin,Math.cos(tilt)*(range-width),forward+.22*Math.sin(u*Math.PI),81+Math.sin(tilt)*range*.48));
+    } else {
+      const angle = forward + sign*(1.24*(u-1)+t*1.19);
+      const height = 78+sign*53*(u-.5)+20*Math.sin(u*Math.PI);
+      outer.push(polar(origin,range,angle,height));
+      inner.push(polar(origin,range-width,angle,height-width*.22));
+    }
+  }
+  const fade = (1-t)**1.4;
+  g.ribbon(inner,outer,pale,blood,fade*.96);
 }
 
 export function floatingNumbers(g,frame) {
   for(const e of frame.effects) {
     if(e.age>.85) continue;
     const t=e.age/.85, a=Math.min(1,(1-t)*2.2);
-    const z=125+80*t;
-    const physical=e.physical ?? e.damage;
-    if(physical>=.5) g.number(add(e.pos,-16,-7,z),Math.round(physical),WARM,a,e.sweet?17:14);
+    const z=146+150*t-69*t*t;
+    const physical=e.type==="true_dmg" ? 0 : e.physical ?? e.damage;
+    if(physical>=.5) g.number(add(e.pos,-16,-7,z),e.sweet ? `✦ ${Math.round(physical)}` : Math.round(physical),
+      e.sweet ? GOLD : WARM,a,e.sweet?21:15);
     if(e.magic>=.5) g.number(add(e.pos,30,8,z+10),Math.round(e.magic),MAGIC,a,15);
+    const trueDamage = e.amount ?? e.damage ?? 0;
+    if(e.type==="true_dmg" && trueDamage>=.5)
+      g.number(add(e.pos,5,-14,z+16),Math.round(trueDamage),"#ffffff",a,23);
     if(e.type==="heal" && e.amount>=.5) g.number(add(e.pos,23,16,z+20),`+${Math.round(e.amount)}`,GREEN,a,14);
   }
 }
 
 export function drawMarker(g,marker) {
-  const t=Math.max(0,Math.min(1,(marker.until-performance.now())/480));
-  const size=18+40*t;
-  const clr=marker.attack?"#ff997e":"#9dd998";
-  for(let i=0;i<(marker.attack?4:3);i++) {
-    const a=i*TAU/(marker.attack?4:3)-Math.PI/2;
-    if(marker.attack) g.segment(polar(marker.point,size,a),polar(marker.point,size-16,a),clr,t,2);
-    else g.stroke([polar(marker.point,size,a-.28),polar(marker.point,size-12,a),polar(marker.point,size,a+.28)],clr,t,1.9,false);
+  const t = Math.max(0,Math.min(1,(marker.until-performance.now())/480));
+  if (marker.kind==="target") {
+    ring(g,marker.point,135,1-t,"#ff4548",6);
+    return;
   }
-  if(marker.attack) g.stroke(circlePoints(marker.point,size-8,22),clr,t*.8,1);
+  const attack = marker.kind==="attack_move";
+  const color = attack ? "#ff5750" : "#9fe392";
+  const size=22+58*t;
+  const count=attack ? 4 : 3;
+  for (let i=0;i<count;i++) {
+    const a=i*TAU/count-Math.PI/2+(attack?Math.PI/4:0);
+    g.stroke([polar(marker.point,size,a-.29),polar(marker.point,size-20,a),polar(marker.point,size,a+.29)],
+      color,t,attack?5:3,false);
+  }
 }
