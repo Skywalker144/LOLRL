@@ -3,6 +3,7 @@ import {drawChart} from "./chart.js";
 import {DEFAULT_DISTANCE,MAX_DISTANCE,MIN_DISTANCE,horizontalWidth} from "./camera.js";
 import {attackRangeDetails,targetsEnemy} from "./controls.js";
 import {championAssets,championFor} from "./champions/registry.js";
+import {abilityIcon} from "./champions/ability-icons.js";
 import {subjects,subjectNames} from "./champions/hwei.js";
 import {clamp} from "./mesh.js";
 import {sampleFrames} from "./animation.js";
@@ -321,7 +322,7 @@ function updateHud(frame) {
     championAssets(id).then(assets=>{
       if (hudId!==id) return;
       hudAssets = assets;
-      updateHud(mode==="live" ? state : liveFrames.at(-1));
+      updateHud(state);
     });
   }
   const hasNewConfig = config!==hudConfig;
@@ -357,19 +358,21 @@ function updateHud(frame) {
     tile.classList.toggle("active",Boolean(p && (p.cast===cast || key==="R" && p.r_left>0)));
     tile.style.setProperty("--cooldown-angle",`${p ? Math.min(360,cooldown/total*360) : 0}deg`);
     tile.querySelector(".ability-state").textContent = p ? cooldownText(cooldown) : "–";
-    const fallback = ability.icons[stage-1] ?? ability.icons[0];
+    let fallback = ability.icons[stage-1] ?? ability.icons[0];
     const icons = hudAssets?.icons;
     const hweiBookKeys = [null,["qq","qw","qe"],["wq","ww","we"],["eq","ew","ee"]];
     const hweiIdx = {Q:0,W:1,E:2}[key];
     let icon = null;
     if (id==="hwei" && p?.hwei_book && hweiBookKeys[p.hwei_book]) {
       icon = key==="R" ? icons?.wash : hweiIdx!=null ? icons?.[hweiBookKeys[p.hwei_book][hweiIdx]] : icons?.[code];
-    } else if (id==="akali" && key==="E" && p?.mark_kind==="akali_e" && icons?.e2) {
-      icon = icons.e2;
-    } else if (id==="akali" && key==="R" && p?.r_charges>0 && icons?.r2) {
-      icon = icons.r2;
+    } else if (id==="akali" && key==="E" && p?.mark_kind==="akali_e") {
+      icon = icons?.e2;
+      fallback = abilityIcon("akali","E2") ?? fallback;
+    } else if (id==="akali" && key==="R" && p?.r_charges>0) {
+      icon = icons?.r2;
+      fallback = abilityIcon("akali","R2") ?? fallback;
     } else if (hammer && (dualSkill || key==="R")) {
-      icon = icons?.[`hammer_${code}`];
+      icon = icons?.[`hammer_${code}`] ?? (key==="R" ? icons?.r : null);
     } else if (key==="Q") {
       icon = icons?.[`q${stage}`] ?? icons?.q ?? icons?.q1;
     } else {
@@ -389,8 +392,12 @@ function updateHud(frame) {
     } else if (small) {
       small.classList.remove("alt-cd");
       small.removeAttribute("aria-label");
-      small.textContent = key==="Q" && qStage>1 ? String(qStage) : "";
-      if (key==="R" && p?.r_charges>0 && id==="ahri") small.textContent = `×${p.r_charges}`;
+      let badge = key==="Q" && qStage>1 ? String(qStage) : "";
+      if (key==="R" && p?.r_charges>0 && id==="ahri") badge = `×${p.r_charges}`;
+      else if (key==="R" && p?.r_charges>0 && id==="akali") badge = "2";
+      else if (key==="E" && p?.e_recast>0 && ["camille","renekton","irelia"].includes(id)) badge = "2";
+      else if (id==="zed" && ((key==="W" && p?.e_recast>0) || (key==="R" && p?.r_recast>0))) badge = "⇄";
+      small.textContent = badge;
     }
   }
   $("abilityQ").dataset.stage = qStage;
