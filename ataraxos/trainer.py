@@ -11,13 +11,20 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from .arena import Batch, FIELDS, METRICS, OBS_SIZE, spec_champions
+from .arena import Batch, CHAMPIONS, FIELDS, METRICS, OBS_SIZE, SEAT_METRICS, spec_champions
 from .learning import auxiliary_targets, lambda_returns, masked_mean, objective, segments
-from .policy import Factorized, LOGITS, Policy, PrivilegedCritic, reset_hidden
+from .policy import Factorized, LOGITS, Policy, PrivilegedCritic, logs, reset_hidden
 
 CHECKPOINT_VERSION = 3
 PREFIX_ENCODING = "bf16-zlib"
 HP_DIFF = METRICS.index("hp_diff")
+DURATION_IDX = METRICS.index("duration")
+DISTANCE_IDX = METRICS.index("distance")
+TAIL_DISTANCE_IDX = METRICS.index("tail_distance")
+SEAT_INDEX = {name: i for i, name in enumerate(SEAT_METRICS)}
+COMBAT_COUNTS = {"aa_hits": "aa_hit", "passive_hits": "passive_hit", "q_casts": "q_cast",
+                 "w_casts": "w_cast", "r_casts": "r_cast"}
+CHAMPION_SLOTS = np.asarray([FIELDS[f"own_champion_{name}"] for name in CHAMPIONS], dtype=np.int64)
 PFSP_WINDOW = 64
 
 
@@ -84,11 +91,14 @@ class Rollout:
     hidden: torch.Tensor
     critic_hidden: torch.Tensor | None
     tactics: np.ndarray
+    roster: dict | None = None
 
 
 class Trainer:
     def __init__(self, cfg, spec, device, seed):
         self.cfg, self.spec, self.device, self.seed = cfg.validate(), spec, torch.device(device), seed
+        self.roster_champions = spec_champions(spec)
+        self.last_roster = None
         torch.manual_seed(seed)
         self.rng = np.random.default_rng(seed)
         self.generator = torch.Generator(device=self.device).manual_seed(seed + 1)
@@ -216,6 +226,7 @@ class Trainer:
         scores = np.zeros((t, s), dtype=np.float32)
         hp_after = np.empty((t, self.cfg.envs, 2), dtype=np.float32)
         tactic = []
+        finished_matches = []
         obs, legal = self.batch.observe()
         seat = torch.arange(s, device=self.device)
         for k in range(t):
@@ -243,7 +254,13 @@ class Trainer:
                     v = prediction[0]
             logits[k], values[k] = prop, v.sigmoid()
             actions[k] = self.policy.sample(prop, m[k], self.generator)
-            done, outcome, stats = self.batch.advance(actions[k].cpu().numpy().reshape(-1, 2, 3))
+            done, outcome, stats, seat_stats = self.batch.advance(
+                actions[k].cpu().numpy().reshape(-1, 2, 3), seat_stats=True)
+            if done.any():
+                heroes = obs[done][:, :, CHAMPION_SLOTS].argmax(axis=2)
+                match_stats = stats[done]
+                finished_matches.append((heroes, outcome[done], match_stats, seat_stats[done]))
+                tactic.append(match_stats)
             d = np.repeat(done, 2)
             ends[k] = d
             scores[k, ::2], scores[k, 1::2] = outcome, 1 - outcome
@@ -261,7 +278,6 @@ class Trainer:
                 self.age[d] = 0
                 self.record_results(done, outcome)
                 self.assign(np.flatnonzero(done))
-                tactic.append(stats[done])
         last_obs = self.tensor(obs.reshape(s, -1))
         if self.critic:
             immediate, _ = self.batch.observe_privileged()
@@ -280,11 +296,84 @@ class Trainer:
         if self.cfg.filter_quantile:
             keep &= abs(advantage) >= np.quantile(abs(advantage[learner]), self.cfg.filter_quantile)
         aux, valid = auxiliary_targets(hp_after, ends[:, ::2])
-        return Rollout(o, m, logits, mag_logits, privileged, actions, self.tensor(advantage), self.tensor(target),
-                       self.tensor(aux.reshape(t, s, 2)), self.tensor(valid.reshape(t, s)),
-                       ends, self.tensor(learner), self.tensor(keep), torch.stack(h0),
+        target_t = self.tensor(target)
+        learner_t = self.tensor(learner)
+        roster = self._roster_summary(o, m, logits, actions, values[:-1], target_t,
+                                      learner_t, finished_matches)
+        return Rollout(o, m, logits, mag_logits, privileged, actions, self.tensor(advantage), target_t,
+                       self.tensor(aux.reshape(t, s, 2)), self.tensor(valid.reshape(t, s).copy()),
+                       ends, learner_t, self.tensor(keep), torch.stack(h0),
                        torch.stack(critic_h0) if critic_h0 else None,
-                       np.concatenate(tactic) if tactic else np.empty((0, len(METRICS))))
+                       np.concatenate(tactic) if tactic else np.empty((0, len(METRICS))),
+                       roster)
+
+    @torch.no_grad()
+    def _roster_summary(self, obs, legal, logits, actions, values, target, learner_mask, finished_matches):
+        slot_tensor = self.tensor(CHAMPION_SLOTS)
+        champ_ids = obs[..., slot_tensor].argmax(dim=-1)
+        cmds = actions[..., 0].long()
+        cmd_logp = logs(logits, legal)[0]
+        ent_cmd = -(cmd_logp.exp() * cmd_logp).sum(-1)
+        val_bce = F.binary_cross_entropy(values.clamp(1e-6, 1. - 1e-6), target, reduction="none")
+
+        active_cmds = cmds[learner_mask]
+        cmd_counts = torch.bincount(active_cmds, minlength=8).cpu().tolist()
+        per_champ = {}
+        for idx, name in enumerate(CHAMPIONS):
+            if name not in self.roster_champions:
+                continue
+            mask = learner_mask & (champ_ids == idx)
+            steps = int(mask.sum().item())
+            c_cmds = torch.bincount(cmds[mask], minlength=8).cpu().tolist() if steps else [0] * 8
+            per_champ[name] = {
+                "steps": steps,
+                "cmd_counts": c_cmds,
+                "entropy_cmd": float(ent_cmd[mask].mean().item()) if steps else None,
+                "value_bce": float(val_bce[mask].mean().item()) if steps else None,
+                "games": 0, "wins": 0.0, "mirror_games": 0, "cross_games": 0, "cross_wins": 0.0,
+                "kills": 0, "kill_games": 0, "combat_games": 0,
+                "duration": 0.0, "distance": 0.0, "tail_distance": 0.0,
+                **dict.fromkeys(COMBAT_COUNTS, 0),
+            }
+
+        matchups = {}
+        for heroes, outcomes, stats, seat_stats in finished_matches:
+            for (c0, c1), s0, row, (seat0, seat1) in zip(heroes.tolist(), outcomes.tolist(), stats, seat_stats):
+                s1 = 1.0 - s0
+                matchups[(c0, c1)] = matchups.get((c0, c1), [0, 0.0])
+                matchups[(c0, c1)][0] += 1
+                matchups[(c0, c1)][1] += s0
+                matchups[(c1, c0)] = matchups.get((c1, c0), [0, 0.0])
+                matchups[(c1, c0)][0] += 1
+                matchups[(c1, c0)][1] += s1
+
+                duration = float(row[DURATION_IDX])
+                dist = float(row[DISTANCE_IDX])
+                tail_dist = float(row[TAIL_DISTANCE_IDX])
+                mirror = c0 == c1
+                for cid, score, seat in ((c0, s0, seat0), (c1, s1, seat1)):
+                    entry = per_champ.get(CHAMPIONS[cid])
+                    if entry is None:
+                        continue
+                    entry["games"] += 1
+                    entry["wins"] += score
+                    if mirror:
+                        entry["mirror_games"] += 1
+                    else:
+                        entry["cross_games"] += 1
+                        entry["cross_wins"] += score
+                    entry["kills"] += int(seat[SEAT_INDEX["kill"]])
+                    entry["kill_games"] += 1
+                    entry["duration"] += duration
+                    entry["distance"] += dist
+                    entry["tail_distance"] += tail_dist
+                    if seat[SEAT_INDEX["complete"]]:
+                        entry["combat_games"] += 1
+                        for key, metric in COMBAT_COUNTS.items():
+                            entry[key] += int(seat[SEAT_INDEX[metric]])
+
+        matchup_rows = [[c0, c1, g, round(w, 2)] for (c0, c1), (g, w) in sorted(matchups.items())]
+        return {"cmd_counts": cmd_counts, "champions": per_champ, "matchups": matchup_rows}
 
     def prefix_groups(self, idx):
         # Similar lengths avoid encoding long runs of padding.
@@ -383,11 +472,24 @@ class Trainer:
         aggregated = sum(w * vals for w, vals in weighted) / total
         result = dict(zip(metrics, aggregated.cpu().tolist()))
         end = time.perf_counter()
+        roster = rollout.roster or {}
+        cmd_counts = roster.get("cmd_counts") or [0] * 8
+        cmd_total = sum(cmd_counts)
+        champ_stats = (roster.get("champions") or {}).values()
+        ents = [c["entropy_cmd"] for c in champ_stats if c.get("entropy_cmd") is not None]
+        bces = [c["value_bce"] for c in champ_stats if c.get("value_bce") is not None]
+        cross_wrs = [c["cross_wins"] / c["cross_games"] for c in champ_stats if c.get("cross_games", 0) > 0]
+        self.last_roster = rollout.roster
         result.update(update=self.update, lr=lr, beta=cfg.beta, alpha_cmd=alphas[0], alpha_dir=alphas[1],
                       alpha_dist=alphas[2], env_steps=int(cfg.envs*self.steps),
                       sample_s=cfg.envs*self.steps/(sampled-before),
                       train_s=int(total.item())/(end-sampled), sample_seconds=sampled-before,
-                      train_seconds=end-sampled, pfsp_min_wr=min(map(self.win_rate, self.eligible_opponents())))
+                      train_seconds=end-sampled, pfsp_min_wr=min(map(self.win_rate, self.eligible_opponents())),
+                      skill_rate=(sum(cmd_counts[2:]) / cmd_total) if cmd_total else 0.0,
+                      roster_ent_min=min(ents) if ents else 0.0,
+                      roster_ent_max=max(ents) if ents else 0.0,
+                      roster_bce_max=max(bces) if bces else 0.0,
+                      roster_wr_std=float(np.std(cross_wrs)) if len(cross_wrs) >= 2 else 0.0)
         if self.device.type == "cuda":
             result["cuda_peak_allocated_mib"] = torch.cuda.max_memory_allocated(self.device) / (1024 ** 2)
             result["cuda_reserved_mib"] = torch.cuda.memory_reserved(self.device) / (1024 ** 2)
