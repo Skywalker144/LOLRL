@@ -23,15 +23,15 @@ export class Scene {
     this.world.fog = new FogExp2(0x111c27,.00017);
     const renderer = this.renderer = new WebGLRenderer({canvas,antialias:true,preserveDrawingBuffer:true});
     renderer.toneMapping = ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.16;
+    renderer.toneMappingExposure = 1.10;
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = PCFSoftShadowMap;
     canvas.dataset.pitch = String(PITCH);
     canvas.dataset.fov = String(FOV);
 
     // 3-point Summoner's Rift daylight + cool rim lighting so painted LoL textures pop cleanly
-    const sky = new HemisphereLight(0xd4ebff,0x646c59,1.85);
-    const sun = new DirectionalLight(0xfff1d6,2.65);
+    const sky = new HemisphereLight(0xd4ebff,0x646c59,1.75);
+    const sun = new DirectionalLight(0xfff1d6,2.45);
     sun.position.set(-460,1180,-420);
     sun.castShadow = true;
     Object.assign(sun.shadow.camera,{left:-1300,right:1300,top:1300,bottom:-1300,far:3200});
@@ -90,8 +90,8 @@ export class Scene {
     const cam = this.camera;
     cam.update(w,h,center,distance,frame ? cameraShake(frame) : [0,0]);
     const g = this.ground, fx = this.effects;
-    g.begin(cam.eye.position);
-    fx.begin(cam.eye.position);
+    g.begin(cam.eye.position,frame?.t ?? 0);
+    fx.begin(cam.eye.position,frame?.t ?? 0);
     this.light.intensity = 0;
     let lifts, configs;
     if (frame) {
@@ -142,10 +142,17 @@ export class Scene {
           if (unit.impact && !frame.effects.some(e=>e.type==="q_impact" && e.seat===seat && e.impactShape))
             warning(g,unit.impact,1,style,true);
         }
-        if (unit.w_aim) {
+        if (unit.w_aim && fighter.config.id==="aatrox") {
           const [dx,dy] = unit.w_aim;
-          const points = Array.from({length:20},(_,i)=>[unit.pos[0]+i*38*dx,unit.pos[1]+i*38*dy]);
-          g.stroke(points,"#eb908c",.70,3.2,false,[7,6]);
+          const px = -dy, py = dx, range = 825, halfW = 80;
+          const end = [unit.pos[0]+dx*range,unit.pos[1]+dy*range,2.2];
+          g.segment([unit.pos[0],unit.pos[1],2.2],end,"#eb908c",.72,3.2);
+          for (const s of [-1,1]) {
+            g.segment([unit.pos[0]+px*halfW*s,unit.pos[1]+py*halfW*s,2.2],
+              [end[0]+px*halfW*s,end[1]+py*halfW*s,2.2],"#c8526e",.44,2);
+          }
+          g.stroke([[end[0]-dx*26+px*halfW,end[1]-dy*26+py*halfW,2.2],end,
+            [end[0]-dx*26-px*halfW,end[1]-dy*26-py*halfW,2.2]],"#ffaca6",.80,3,false);
         }
         if (unit.r_left>0 && fighter.config.id==="aatrox") {
           g.stroke(circlePoints(unit.pos,body+38),style.blood,.66,8);
@@ -176,7 +183,7 @@ export class Scene {
       if (burst) {
         const [x,z] = burst.to && burst.type==="flash_cast" ? burst.to : burst.pos;
         this.light.position.set(x,64,z);
-        this.light.color.set(burst.type==="flash_cast" ? 0xffd57a : 0xff6b47);
+        this.light.color.set(burst.type==="flash_cast" ? 0xffd57a : (styles[burst.seat]?.warm ?? 0xff6b47));
         this.light.intensity = 15500*(1-burst.age/.24)**2;
       }
     } else {
