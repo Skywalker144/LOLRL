@@ -26,4 +26,4 @@ exec python -m ataraxos "${roster[@]}" --out runs/all-champions --updates 0 --au
     --envs 512 --algo ripo_factored --magnet-mode emagnet_fwd --privileged-critic --pfsp \
     --set width=512 --set layers=2 --set critic_width=512 --set anneal=5000 --set lr_floor=0.2 \
     --set archive_every=200 --set archive_size=20 \
-    --eval-pairs 8 --eval-every 100 --save-every 50 --plot-every 50 --replay-every 200 "$@"
+    --eval-pairs 26 --eval-every 100 --save-every 50 --plot-every 25 --replay-every 200 "$@"
