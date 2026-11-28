@@ -1,4 +1,5 @@
 #include "arena.hpp"
+#include <utility>
 
 namespace arena {
 namespace {
@@ -21,7 +22,56 @@ std::array<Vec,4> trapezoid(double back, double front, double near_half, double 
 }
 double rem(double until, double now) { return std::max(0., until-now); }
 bool ready(double until, double now) { return until <= now+eps; }
-bool locked(const Fighter& p, double t) { return !ready(p.cc,t) || p.pull || !ready(p.pull_lock,t); }
+bool locked(const Fighter& p, double t) {
+    return !ready(p.cc,t) || p.pull || !ready(p.pull_lock,t) || !ready(p.charm,t) ||
+        !ready(p.stun,t) || !ready(p.knockback,t) || !ready(p.fear,t);
+}
+enum Boost { Plain, HeavyStrike, FuryStrike, ChargedFuryStrike, BladeFirst, BladeSecond, BladeTrue, HammerHit, CannonSunder, AkaliStrike };
+enum DashSkill { OrdinaryDash, Hook, WallJump, FirstSlice, SecondSlice, FurySlice, HammerLeap,
+    SpiritRush, TargetedDash, AkaliUltimateDash };
+bool new_kit(const Config& c) { return c.champion != ChampionId::Aatrox; }
+bool mage_kit(ChampionId id) { return id == ChampionId::Hwei || id == ChampionId::Syndra || id == ChampionId::Ekko; }
+bool assassin_kit(ChampionId id) {
+    return id == ChampionId::Akali || id == ChampionId::Irelia || id == ChampionId::Talon || id == ChampionId::Zed;
+}
+bool mobile_cast(const Config& c, const Fighter& p) {
+    return (c.champion == ChampionId::Darius && p.cast == Q) ||
+        (c.champion == ChampionId::Camille && p.cast == W) || (c.champion == ChampionId::Syndra && p.cast == Q);
+}
+bool in_cone(Vec delta, Vec direction, const Ability& spell, double enemy_body) {
+    double distance = delta.norm();
+    if (distance > spell.range+enemy_body+eps) return false;
+    Vec edge = bearing(spell.angle/2);
+    if (distance < eps || delta.dot(direction) >= distance*edge.x-eps) return true;
+    // Outside the angular span, the nearest points are on the finite radial edges.
+    Vec along = direction*(spell.range*edge.x);
+    Vec side = direction.left()*(spell.range*edge.y);
+    double reach2 = enemy_body*enemy_body+eps;
+    return segment_dist2(delta,{},along+side) <= reach2 || segment_dist2(delta,{},along-side) <= reach2;
+}
+double renekton_q_radius(const Config& kit, const Fighter& p, double t) {
+    const auto& q = kit.abilities[0];
+    return q.range*(p.r_end > t ? q.range_multiplier : 1.);
+}
+double fox_fire_range(const Ability& spell, const Fighter& p, double t) {
+    return p.extra_end > t ? std::max(spell.range,spell.bonus_range) : spell.range;
+}
+// Intersect a swept segment with the finite gate, whose normal is the cast direction.
+bool crosses_gate(Vec from, Vec to, Vec center, Vec normal, double half_width) {
+    Vec ray = to-from;
+    double denominator = ray.dot(normal);
+    if (std::abs(denominator) < eps) return false;
+    double fraction = (center-from).dot(normal)/denominator;
+    return fraction >= 0. && fraction <= 1. && std::abs((from+ray*fraction-center).cross(normal)) <= half_width;
+}
+bool fury_ready(const Config& c, const Fighter& p) {
+    return c.resource_type == Resource::Fury && p.resource >= 50;
+}
+double hex_projection(Vec radial) {
+    double projection = 0;
+    for (int k = 0; k < 6; ++k) projection = std::max(projection,radial.dot(bearing(tau*(k+.5)/6)));
+    return projection;
+}
 }
 
 Shape q_shape(const Config& c, int stage) {
@@ -60,7 +110,9 @@ std::array<Vec,4> tether_shape(const Config& c) {
 }
 
 Game::Game(const Config& config, std::uint64_t seed, bool render)
-    : c(config), history(c.delay_ticks+1), distances(c.tail_ticks()),
+    : Game(config,config,seed,render) {}
+Game::Game(const Config& first, const Config& second, std::uint64_t seed, bool render)
+    : c(first), history(c.delay_ticks+1), distances(c.tail_ticks()), seats{&first,&second},
       visual(render ? std::make_unique<Visuals>() : nullptr) { reset(seed); }
 
 double Game::random() {
@@ -69,16 +121,27 @@ double Game::random() {
     z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
     return double((z ^ (z >> 31)) >> 11) * 0x1p-53;
 }
-Vec Game::clamp(Vec pos) const {
-    double limit = c.radius-c.body;
-    return pos.norm2() > limit*limit ? pos.unit()*limit : pos;
+Vec Game::clamp(int i, Vec pos) const {
+    const auto& p = current.p[i];
+    const auto& other = current.p[1-i];
+    double t = now(), limit = c.radius-config(i).body;
+    if (config(i).champion == ChampionId::Renekton) limit = c.radius-body(i,p,t);
+    if (pos.norm2() > limit*limit) pos = pos.unit()*limit;
+    if (other.cage_end > t) {
+        Vec radial = pos-other.cage_center;
+        double radius = config(1-i).abilities[3].radius;
+        double projection = hex_projection(radial);
+        double apothem = radius*std::cos(tau/12);
+        if (projection > apothem) pos = other.cage_center+radial*(apothem/projection);
+    }
+    return pos;
 }
 void Game::reset(std::uint64_t seed) {
     clock = {};
     clock.rng = seed;
     double angle = tau*random(), d = c.spawn_min + random()*(c.spawn_max-c.spawn_min);
     Vec p = bearing(angle)*(d/2);
-    scenario({p*-1,p},{c.hp,c.hp});
+    scenario({p*-1,p},{config(0).hp,config(1).hp});
 }
 void Game::scenario(std::array<Vec,2> positions, std::array<double,2> hp) {
     auto rng = clock.rng;
@@ -92,39 +155,188 @@ void Game::scenario(std::array<Vec,2> positions, std::array<double,2> hp) {
     }
     for (int i = 0; i < 2; ++i) {
         auto& p = current.p[i];
-        p.pos = clamp(positions[i]);
+        const auto& kit = config(i);
+        p.pos = p.seen_pos = clamp(i,positions[i]);
         p.face = (positions[1-i]-positions[i]).unit();
-        p.hp = std::clamp(hp[i],0.,c.hp);
+        p.hp = std::clamp(hp[i],0.,kit.hp);
+        if (kit.resource_type == Resource::Mana || kit.resource_type == Resource::Energy) p.resource = kit.resource_max;
+        recent_trail[i].fill({p.pos,p.hp,0});
+        if (kit.champion == ChampionId::Ekko) p.echo_pos = p.pos;
     }
     std::fill(history.begin(),history.end(),current);
     std::fill(distances.begin(),distances.end(),0.);
 }
-double Game::ms_bonus(const Fighter& p, double t) const {
-    return p.r_end > t ? c.r_speed * std::pow(c.r_decay,std::floor((t-p.r_start+eps)/c.r_interval)) : 0.;
+double Game::ad(int i, const Fighter& p, double t) const {
+    const auto& kit = config(i);
+    if (kit.champion == ChampionId::Aatrox) return kit.ad*(1+(p.r_end > t ? kit.r_ad : 0));
+    return kit.ad+(kit.champion == ChampionId::Darius && p.buff_end > t ? 55 : 0);
 }
-double Game::ms(const Fighter& p, double t) const {
-    double v = c.speed*(1+ms_bonus(p,t))*(p.slow > t ? 1-c.w_slow : 1.);
+double Game::bonus_ad(int i, const Fighter& p, double t) const {
+    return ad(i,p,t)-config(i).ad;
+}
+double Game::hp_max(int i, const Fighter& p, double t) const {
+    const auto& kit = config(i);
+    return kit.hp+(kit.champion == ChampionId::Renekton && p.r_end > t ? 300. : 0.);
+}
+double Game::body(int i, const Fighter& p, double t) const {
+    const auto& kit = config(i);
+    return kit.body*(p.r_end > t ? kit.r_size : 1.);
+}
+double Game::attack_speed(int i, const Fighter& p, double t) const {
+    const auto& kit = config(i);
+    if (kit.champion == ChampionId::Jayce && !p.form && p.w_charges && p.boost_end > t) return 2.5;
+    if (kit.champion == ChampionId::Camille && p.boost_end > t) return kit.as*1.40;
+    if (kit.champion == ChampionId::Irelia && p.stacks_end > t) return kit.as*(1+kit.p_fraction*p.stacks);
+    return kit.as;
+}
+double Game::ms_bonus(int i, const Fighter& p, double t) const {
+    const auto& kit = config(i);
+    double stance = kit.champion == ChampionId::Aatrox && p.r_end > t
+        ? kit.r_speed*std::pow(kit.r_decay,std::floor((t-p.r_start+eps)/kit.r_interval)) : 0.;
+    if (p.speed_end > t) stance += p.speed_bonus*(p.speed_decay ? (p.speed_end-t)/(p.speed_end-p.speed_start) : 1.);
+    return stance;
+}
+double Game::ms(int i, const Fighter& p, double t) const {
+    const auto& kit = config(i);
+    double slow = 0.;
+    if (p.slow > t) slow = p.slow_start > 0. ? p.slow_amount*(p.slow-t)/(p.slow-p.slow_start) : p.slow_amount;
+    double v = kit.speed*(1+ms_bonus(i,p,t))*(1-slow);
     if (v > 490) return 230 + .5*v;
     if (v > 415) return 83 + .8*v;
     return v < 220 ? 110 + .5*v : v;
 }
-double Game::range(const Fighter& a, const Fighter& b, double t) const {
-    return c.aa_range + (ready(a.p_ready,t) ? c.p_range : 0)
-           + c.body*((a.r_end > t ? c.r_size : 1.) + (b.r_end > t ? c.r_size : 1.));
+double Game::attack_range(int i, const Fighter& p, double t) const {
+    const auto& kit = config(i);
+    double base = kit.champion == ChampionId::Jayce && p.form ? kit.followup_range : kit.aa_range;
+    if (kit.champion == ChampionId::Aatrox && ready(p.p_ready,t)) return base+kit.p_range;
+    if (kit.champion == ChampionId::Renekton && p.r_end > t) base += 25;
+    if (p.aa_boost_end > t) {
+        if (p.aa_boost == HeavyStrike || p.aa_boost == FuryStrike || p.aa_boost == ChargedFuryStrike)
+            base += kit.abilities[1].range;
+        if (p.aa_boost == BladeFirst || p.aa_boost == BladeSecond || p.aa_boost == BladeTrue)
+            base += kit.abilities[0].range;
+        if (p.aa_boost == AkaliStrike
+            || (kit.champion == ChampionId::Ekko && p.aa_boost != Plain && ready(p.root,t)))
+            base = kit.followup_range;
+    }
+    return base;
 }
-void Game::mask(int i, const Fighter& other, bool* out) const {
+double Game::range(int i, const Fighter& a, const Fighter& b, double t, double enemy_time) const {
+    const auto& ka = config(i);
+    const auto& kb = config(1-i);
+    double bodies = ka.body == kb.body ? ka.body*((a.r_end > t ? ka.r_size : 1.)+(b.r_end > enemy_time ? kb.r_size : 1.))
+        : body(i,a,t)+body(1-i,b,enemy_time);
+    return attack_range(i,a,t)+bodies;
+}
+const Ability& Game::ability(int i, const Fighter& p, int command) const {
+    int slot = command-Q+(p.form && command != R ? 4 : 0);
+    return config(i).abilities[slot];
+}
+bool Game::visible(int, const Fighter& p, double t) const { return ready(p.stealth,t) || p.reveal_end > t; }
+Vec Game::known_position(int seat, const Fighter& historical, double time) const {
+    return visible(seat,historical,time) ? historical.pos : historical.seen_pos;
+}
+
+TrailPoint Game::four_seconds_ago(int seat) const {
+    return recent_trail[seat][std::max(0,clock.tick-rewind_ticks)%(rewind_ticks+1)];
+}
+
+const WorldObject* Game::find_object(int seat, ObjectKind kind, double t) const {
+    const auto& slots = current.objects[seat];
+    auto found = std::find_if(slots.begin(),slots.end(),[&](const auto& o) { return o.kind == kind && o.end > t; });
+    return found == slots.end() ? nullptr : &*found;
+}
+
+WorldObject* Game::find_object(int seat, ObjectKind kind, double t) {
+    return const_cast<WorldObject*>(std::as_const(*this).find_object(seat,kind,t));
+}
+
+WorldObject* Game::place(int seat, WorldObject object) {
+    auto& slots = current.objects[seat];
+    auto slot = std::find_if(slots.begin(),slots.end(),[&](const auto& o) {
+        return o.kind == ObjectKind::None || ready(o.end,now());
+    });
+    if (slot == slots.end()) slot = std::min_element(slots.begin(),slots.end(),[](const auto& a,const auto& b) {
+        return a.end < b.end;
+    });
+    *slot = object;
+    return &*slot;
+}
+
+void Game::conceal(int seat, double t) {
+    auto& p = current.p[seat];
+    if (config(seat).champion != ChampionId::Akali) return;
+    const auto* smoke = find_object(seat,ObjectKind::AkaliSmoke,t);
+    p.stealth = smoke && (p.pos-smoke->pos).norm2() <= smoke->radius*smoke->radius ? smoke->end : 0.;
+}
+
+void Game::mask(int i, const Fighter& other, bool* out, double enemy_time) const {
     std::fill(out,out+8,false);
     out[NOOP] = true;
     const auto& p = current.p[i];
+    const auto& kit = config(i);
     double t = now();
-    if (clock.done || locked(p,t)) return;
-    out[E] = ready(p.e_ready,t);
-    out[FLASH] = !p.flash_used && ready(p.flash_ready,t);
+    if (clock.done) return;
+    if (p.channel > t) { out[W] = kit.champion == ChampionId::Irelia; return; }
+    if (locked(p,t)) return;
+    if (p.aa_windup > t && (p.aa_boost == FuryStrike || p.aa_boost == ChargedFuryStrike)) return;
+    const auto& live_enemy = current.p[1-i];
+    ChampionId opposing_kit = config(1-i).champion;
+    bool immediate_phase = opposing_kit == ChampionId::Ekko || opposing_kit == ChampionId::Zed;
+    bool targetable = ready(other.untargetable,enemy_time) && visible(1-i,other,enemy_time)
+        && visible(1-i,live_enemy,t) && (!immediate_phase || ready(live_enemy.untargetable,t));
+    bool rooted = p.root > t;
+    double r = range(i,p,other,t,enemy_time), delta = (p.pos-other.pos).norm2();
+    if (new_kit(kit)) {
+        if (p.cast != NOOP) {
+            out[MOVE] = !rooted && mobile_cast(kit,p);
+            out[FLASH] = !rooted && kit.champion == ChampionId::Darius && p.cast == Q && !p.flash_used && ready(p.flash_ready,t);
+            return;
+        }
+        out[MOVE] = !rooted && p.wall_hang <= t;
+        out[FLASH] = out[MOVE] && !p.flash_used && ready(p.flash_ready,t);
+        out[ATTACK] = targetable && !p.dash && p.wall_hang <= t && p.aa_windup == 0 && ready(p.aa_ready,t) && delta <= r*r;
+        if (mage_kit(kit.champion) || assassin_kit(kit.champion)) {
+            for (int cmd = Q; cmd <= R; ++cmd) {
+                out[cmd] = mage_kit(kit.champion) ? mage_legal(i,cmd,other,t) : assassin_legal(i,cmd,other,t,enemy_time);
+                if (rooted && kit.champion == ChampionId::Ekko && (cmd == E || cmd == R)) out[cmd] = false;
+            }
+            if (kit.champion == ChampionId::Syndra) out[R] &= targetable;
+            return;
+        }
+        const std::array<double,4> cooldowns{p.q_ready,p.w_ready,p.e_ready,p.r_ready};
+        for (int cmd = Q; cmd <= R; ++cmd) {
+            const auto& spell = ability(i,p,cmd);
+            bool recast = (cmd == Q && kit.champion == ChampionId::Camille && p.q_stage && p.q_window > t)
+                || (cmd == E && p.e_window > t && !p.dash)
+                || (cmd == R && p.r_charges && ready(p.r_next,t) && p.r_end > t);
+            bool uses_mana = kit.resource_type == Resource::Mana && !(cmd == R && p.r_charges) &&
+                !(cmd == E && kit.champion == ChampionId::Camille && recast) &&
+                !(cmd == Q && kit.champion == ChampionId::Camille && recast);
+            out[cmd] = (recast || ready(cooldowns[cmd-Q],t)) && (!uses_mana || p.resource+eps >= spell.cost);
+            if (p.wall_hang > t && cmd != E) out[cmd] = false;
+        }
+        if (p.dash) out[E] = false;
+        if (kit.champion == ChampionId::Darius || kit.champion == ChampionId::Camille)
+            out[R] &= targetable && delta <= kit.abilities[3].range*kit.abilities[3].range;
+        if (kit.champion == ChampionId::Jayce && p.form) {
+            double q_range = ability(i,p,Q).range, e_range = ability(i,p,E).range+body(1-i,other,enemy_time);
+            out[Q] &= targetable && delta <= q_range*q_range;
+            out[E] &= targetable && delta <= e_range*e_range;
+        }
+        if (rooted) {
+            if (kit.champion == ChampionId::Renekton || kit.champion == ChampionId::Camille) out[E] = false;
+            if (kit.champion == ChampionId::Camille || kit.champion == ChampionId::Ahri) out[R] = false;
+            if (kit.champion == ChampionId::Jayce && p.form) out[Q] = false;
+        }
+        return;
+    }
+    out[E] = !rooted && ready(p.e_ready,t);
+    out[FLASH] = !rooted && !p.flash_used && ready(p.flash_ready,t);
     if (p.cast == Q || p.cast == W) return;
-    out[MOVE] = true;
+    out[MOVE] = !rooted;
     if (p.cast != NOOP) return;
-    double r = range(p,other,t);
-    out[ATTACK] = !p.dash && p.aa_windup == 0 && ready(p.aa_ready,t) && (p.pos-other.pos).norm2() <= r*r;
+    out[ATTACK] = targetable && !p.dash && p.aa_windup == 0 && ready(p.aa_ready,t) && delta <= r*r;
     out[Q] = ready(p.q_ready,t) && (p.q_stage == 0 || ready(p.q_next,t));
     out[W] = ready(p.w_ready,t);
     out[R] = ready(p.r_ready,t);
@@ -132,12 +344,22 @@ void Game::mask(int i, const Fighter& other, bool* out) const {
 Action Game::action(int i, int cmd, int direction, int distance, bool mirror) const {
     if (cmd < 0 || cmd > FLASH || direction < 0 || direction >= 16 || distance < 0 || distance >= 2)
         throw std::invalid_argument("action out of range");
-    Vec x = delayed().p[1-i].pos-current.p[i].pos;
+    const auto& enemy = delayed().p[1-i];
+    const auto& own = current.p[i];
+    Vec x = known_position(1-i,enemy,history_now())-own.pos;
+    double aim_distance = x.norm();
     x = x.norm2() > eps ? x.unit() : current.p[i].face;
     Vec rot = bearing(tau * direction / 16 * (mirror ? -1 : 1));
-    double d = cmd == E ? (distance ? c.e_long : c.e_short)
-                       : (distance ? c.f_long : c.f_short);
-    return {cmd,x*rot.x+x.left()*rot.y,d,false,mirror ? (16-direction)%16 : direction,distance};
+    const auto& kit = config(i);
+    double d = cmd == E ? (distance ? kit.e_long : kit.e_short)
+                       : (distance ? kit.f_long : kit.f_short);
+    Vec aim = x*rot.x+x.left()*rot.y;
+    if (mage_kit(kit.champion) || assassin_kit(kit.champion)) {
+        if (cmd >= Q && cmd <= R && cmd != E) d = aim_distance;
+        if (cmd == R && kit.champion == ChampionId::Akali && own.recast_r > now()
+            && direction == 0 && own.motion == MOVE) aim = own.move;
+    }
+    return {cmd,aim,d,false,mirror ? (16-direction)%16 : direction,distance};
 }
 Action Game::point(int cmd, Vec target, int seat) const {
     if (cmd < 0 || cmd > ATTACK_MOVE || !std::isfinite(target.x) || !std::isfinite(target.y))
@@ -152,25 +374,42 @@ bool Game::threatened(int i, double t) const {
     const auto& p = current.p[i];
     if (current.tether[1-i].end > t) return true;
     if (current.missile[1-i].left > 0 && (current.missile[1-i].pos-p.pos).norm() < 450) return true;
+    for (const auto& missile : current.projectiles[1-i]) {
+        if (missile.kind != MissileKind::None && (missile.pos-p.pos).norm2() < 450*450) return true;
+    }
     Vec d = p.pos-enemy.pos;
-    return enemy.cast == Q && q_hit(c,enemy.q_stage,{d.dot(enemy.cast_dir),enemy.cast_dir.cross(d)},c.body) != 0;
+    const auto& other = config(1-i);
+    return enemy.cast == Q && (new_kit(other) ? d.norm() <= other.abilities[0].range :
+        q_hit(other,enemy.q_stage,{d.dot(enemy.cast_dir),enemy.cast_dir.cross(d)},config(i).body) != 0);
 }
 void Game::start_attack(int i, double t) {
     auto& p = current.p[i];
-    p.aa_empowered = ready(p.p_ready,t);
-    p.aa_windup = t+c.windup/c.as;
-    p.aa_ready = t+1/c.as;
+    const auto& kit = config(i);
+    double rate = attack_speed(i,p,t);
+    if (p.aa_boost_end <= t) p.aa_boost = Plain;
+    p.aa_empowered = new_kit(kit) ? p.aa_boost || (kit.champion == ChampionId::Jayce && !p.form && p.w_charges)
+                                : ready(p.p_ready,t);
+    bool fury = p.aa_boost == FuryStrike || p.aa_boost == ChargedFuryStrike;
+    p.aa_windup = t+(fury ? kit.abilities[1].cast : kit.windup/rate);
+    p.aa_ready = std::max(p.aa_windup,t+1/rate);
+    if (fury) {
+        p.cast = W; p.cast_start = t; p.cast_end = p.aa_windup;
+    }
+    if (kit.champion == ChampionId::Akali) p.reveal_end = t+.9;
     p.face = (current.p[1-i].pos-p.pos).unit();
 }
 void Game::cast(int i, const Action& a, double t, const Mask& legal) {
     auto& p = current.p[i];
+    const auto& c = config(i);
     p.last_cmd = a.cmd == CHASE || a.cmd == ATTACK_MOVE ? ATTACK : a.cmd == STOP ? NOOP : a.cmd;
     p.last_dir = a.dir_index;
     p.last_dist = a.dist_index;
     if (a.cmd == NOOP) return;
     if (a.cmd < STOP && !legal[a.cmd]) return;
     if (a.cmd >= STOP && !legal[MOVE]) return;
-    if (a.cmd != ATTACK && a.cmd != CHASE && a.cmd != ATTACK_MOVE && p.aa_windup > 0) {
+    bool changes_book = c.champion == ChampionId::Hwei
+        && (p.hwei_book == 0 ? a.cmd >= Q && a.cmd <= E : a.cmd == R);
+    if (a.cmd != ATTACK && a.cmd != CHASE && a.cmd != ATTACK_MOVE && !changes_book && p.aa_windup > 0) {
         p.aa_windup = 0;
         p.aa_ready = t;
     }
@@ -178,15 +417,15 @@ void Game::cast(int i, const Action& a, double t, const Mask& legal) {
         p.motion = a.cmd == STOP ? NOOP : a.cmd == MOVE && a.point ? STOP : a.cmd;
         p.move = a.dir;
         bool has_goal = (a.cmd == MOVE && a.point) || a.cmd == ATTACK_MOVE;
-        p.goal = has_goal ? clamp(p.pos+a.dir*a.distance) : p.pos;
+        p.goal = has_goal ? clamp(i,p.pos+a.dir*a.distance) : p.pos;
         return;
     }
     if (a.cmd == ATTACK) {
         p.motion = NOOP;
         start_attack(i,t);
-    } else if (a.cmd == E || a.cmd == FLASH) {
+    } else if (a.cmd == FLASH || (a.cmd == E && !new_kit(c))) {
         double d = a.cmd == E ? std::clamp(a.distance,c.e_min,c.e_max) : std::clamp(a.distance,0.,c.f_max);
-        Vec target = clamp(p.pos+a.dir*d);
+        Vec target = clamp(i,p.pos+a.dir*d);
         p.trail_from = p.pos;
         p.trail_to = target;
         p.trail_cmd = a.cmd;
@@ -206,9 +445,13 @@ void Game::cast(int i, const Action& a, double t, const Mask& legal) {
             if (p.cast == Q) ++stats[QFLASH];
             p.flash_used = true;
             p.flash_ready = t+c.f_cd;
-            if (p.dash) p.dash_goal = clamp(p.dash_goal+target-p.pos);
+            if (p.dash) p.dash_goal = clamp(i,p.dash_goal+target-p.pos);
             p.pos = target;
         }
+    } else if (new_kit(c)) {
+        if (mage_kit(c.champion)) cast_mage(i,a,t);
+        else if (assassin_kit(c.champion)) cast_assassin(i,a,t);
+        else cast_kit(i,a,t);
     } else {
         p.cast = a.cmd;
         p.cast_start = t;
@@ -235,12 +478,146 @@ void Game::cast(int i, const Action& a, double t, const Mask& legal) {
         }
     }
 }
+
+void Game::emit(VisualEvent event) {
+    if (visual) visual->events.push_back(event);
+}
+void Game::apply_dash(int i, Vec goal, double speed, int skill, double t) {
+    auto& p = current.p[i];
+    p.trail_from = p.pos;
+    p.trail_to = p.dash_goal = clamp(i,goal);
+    p.trail_cmd = E;
+    p.trail_end = t+.35;
+    p.dash = skill == TargetedDash || (p.dash_goal-p.pos).norm2() > eps;
+    p.dash_hit = false;
+    p.dash_speed = speed;
+    p.dash_skill = skill;
+    if (p.dash || skill == Hook) emit({Effect::Dash,i,p.pos,p.dash_goal});
+}
+Projectile* Game::launch(int i, Projectile missile) {
+    auto& projectiles = current.projectiles[i];
+    auto slot = std::find_if(projectiles.begin(),projectiles.end(),[](const Projectile& p) { return p.kind == MissileKind::None; });
+    if (slot == projectiles.end()) return nullptr;
+    *slot = missile;
+    return &*slot;
+}
+void Game::empower_fury(Fighter& p, double t, double amount, double max_hp) {
+    p.resource = std::min(100., p.resource + amount*(p.hp < max_hp/2 ? 1.5 : 1.));
+    p.last_combat = t;
+}
+void Game::cast_kit(int i, const Action& a, double t) {
+    auto& p = current.p[i];
+    const auto& enemy = current.p[1-i];
+    const auto& kit = config(i);
+    const auto& spell = ability(i,p,a.cmd);
+    ChampionId id = kit.champion;
+    std::array<double*,4> cooldown{&p.q_ready,&p.w_ready,&p.e_ready,&p.r_ready};
+    bool second_q = a.cmd == Q && id == ChampionId::Camille && p.q_stage && p.q_window > t;
+    bool second_e = a.cmd == E && p.e_window > t;
+    bool next_r = a.cmd == R && id == ChampionId::Ahri && p.r_charges > 0;
+    bool free = second_q || (second_e && id == ChampionId::Camille) || next_r;
+    if (kit.resource_type == Resource::Mana && !free) p.resource = std::max(0.,p.resource-spell.cost);
+    if (!(second_q || second_e || next_r)) *cooldown[a.cmd-Q] = t+spell.cooldown;
+    if (a.cmd == Q) ++stats[Q1_CAST+(second_q ? 1 : 0)];
+    if (a.cmd == W) ++stats[W_CAST];
+    if (a.cmd == R) {
+        ++stats[R_CAST]; stats[R_TIME] += t; stats[R_HP] += p.hp/hp_max(i,p,t);
+    }
+    p.cast_dir = a.dir;
+    if (id == ChampionId::Jayce && a.cmd == R) {
+        std::swap(p.q_ready,p.alt_ready[0]); std::swap(p.w_ready,p.alt_ready[1]); std::swap(p.e_ready,p.alt_ready[2]);
+        p.form = 1-p.form;
+        p.speed_start = t; p.speed_end = t+spell.duration; p.speed_bonus = spell.damage/kit.speed; p.speed_decay = false;
+        p.aa_boost = p.form ? HammerHit : CannonSunder;
+        p.aa_boost_end = t+8;
+        emit({Effect::FormChange,i,p.pos,p.pos,0,0,0,p.form,true,false,0,p.form ? "hammer" : "cannon"});
+        return;
+    }
+    if ((id == ChampionId::Darius && a.cmd == W) || (id == ChampionId::Renekton && a.cmd == W)
+        || (id == ChampionId::Camille && a.cmd == Q)) {
+        if (id == ChampionId::Darius) p.aa_boost = HeavyStrike;
+        if (id == ChampionId::Renekton) {
+            bool full = fury_ready(kit,p);
+            p.aa_boost = full ? ChargedFuryStrike : FuryStrike;
+            if (full) p.resource -= 50;
+        }
+        if (id == ChampionId::Camille) {
+            p.aa_boost = !second_q ? BladeFirst : ready(p.q_next,t) ? BladeTrue : BladeSecond;
+            if (second_q) { p.q_stage = 0; p.q_window = p.q_next = 0; }
+        }
+        p.aa_boost_end = t+4;
+        p.aa_ready = t;
+        return;
+    }
+    if (id == ChampionId::Renekton && a.cmd == E) {
+        bool full = second_e && fury_ready(kit,p);
+        if (full) p.resource -= 50;
+        p.e_window = 0;
+        int skill = full ? FurySlice : second_e ? SecondSlice : FirstSlice;
+        double distance = std::clamp(a.distance,spell.range*.5,spell.range);
+        apply_dash(i,p.pos+a.dir*distance,spell.speed,skill,t);
+        return;
+    }
+    if (id == ChampionId::Camille && a.cmd == E) {
+        if (second_e) {
+            p.wall_hang = p.e_window = 0;
+            Vec target = enemy.pos-p.pos;
+            double distance = target.dot(a.dir) > .88*target.norm() ? spell.range : spell.range/2;
+            apply_dash(i,p.pos+a.dir*distance,spell.speed,WallJump,t);
+        } else {
+            // Positive root of |pos + k*dir|² = R². Use the wall, not the center limit.
+            double along = p.pos.dot(a.dir);
+            double distance = -along+std::sqrt(std::max(0.,along*along+c.radius*c.radius-p.pos.norm2()));
+            p.hook_point = p.pos+a.dir*std::min(distance,spell.range);
+            if (distance <= spell.range+eps) apply_dash(i,p.hook_point,spell.speed,Hook,t);
+            else {
+                p.trail_from = p.pos; p.trail_to = p.hook_point; p.trail_end = t+.16;
+                emit({Effect::SkillImpact,i,p.hook_point,p.pos,0,0,0,1,false,false,0,"camille_hook"});
+            }
+        }
+        return;
+    }
+    if (id == ChampionId::Jayce && !p.form && a.cmd == E) {
+        p.gate_pos = clamp(i,p.pos+a.dir*std::clamp(a.distance,0.,spell.range));
+        p.gate_dir = a.dir;
+        p.gate_end = t+spell.duration;
+        p.gate_used = false;
+        return;
+    }
+    if (id == ChampionId::Jayce && p.form && a.cmd == Q) {
+        Vec direction = (enemy.pos-p.pos).unit();
+        apply_dash(i,enemy.pos-direction*(body(i,p,t)+body(1-i,enemy,t))*.65,spell.speed,HammerLeap,t);
+        // Point-blank leaps still resolve an impact.
+        return;
+    }
+    if (id == ChampionId::Ahri && a.cmd == R) {
+        if (!next_r) { p.r_end = t+spell.duration; p.r_charges = 3; }
+        --p.r_charges;
+        p.r_next = t+1;
+        Vec direction = a.dir;
+        if (!a.point && a.dir_index == 0) {
+            if (p.motion == MOVE) direction = p.move;
+            else if (p.motion == STOP && (p.goal-p.pos).norm2() > eps) direction = (p.goal-p.pos).unit();
+        }
+        apply_dash(i,p.pos+direction*spell.range,spell.move_speed+ms(i,p,t),SpiritRush,t);
+        p.trail_cmd = R;
+        emit({Effect::SkillImpact,i,p.dash_goal,p.pos,0,0,0,3-p.r_charges,true,false,0,"ahri_r_dash"});
+        return;
+    }
+    p.cast = a.cmd;
+    p.cast_start = t; p.cast_end = t+spell.cast;
+    p.cast_empowered = id == ChampionId::Renekton && a.cmd == Q && fury_ready(kit,p);
+    if (p.cast_empowered) p.resource -= 50;
+    if (id == ChampionId::Camille && a.cmd == R) p.untargetable = p.cast_end;
+    if (!mobile_cast(kit,p) && spell.cast > 0) p.motion = NOOP;
+    if (a.cmd == Q || a.cmd == E) p.face = a.dir;
+}
 void Game::advance(const std::array<Action,2>& actions, int ticks, std::array<bool,2> apply) {
     if (clock.done) return;
     if (visual) visual->events.clear();
     double t = now();
     std::array<Mask,2> legal;
-    for (int i = 0; i < 2; ++i) mask(i,current.p[1-i],legal[i].data());
+    for (int i = 0; i < 2; ++i) mask(i,current.p[1-i],legal[i].data(),t);
     for (int i = 0; i < 2; ++i) if (apply[i]) cast(i,actions[i],t,legal[i]);
     tick();
     continue_ticks(ticks-1);
@@ -252,92 +629,691 @@ void Game::continue_ticks(int ticks) {
     }
 }
 
+struct Game::Combat {
+    struct Hit {
+        int seat;
+        double physical, magic, pure, healing, drain, raw_damage;
+        bool shatter, attack, passive;
+    };
+    Game& game;
+    double t;
+    const std::array<Vec,2>& old;
+    std::array<Hit,48> impacts;
+    int count = 0;
+    std::array<double,2> damage{}, heal{}, airborne{}, stun{}, charm{}, knockback{}, pull_speed{}, fear{}, root{};
+    std::array<bool,2> pulled{};
+    std::array<Vec,2> anchors{};
+
+    bool targetable(int seat) const { return ready(game.current.p[seat].untargetable,t); }
+    void hit(int i, double physical, double magic, double pure = 0, double healing = 0,
+             bool shatter = false, bool attack = false, bool passive = false, double drain = 0) {
+        if (!targetable(1-i) || count == int(impacts.size())) return;
+        const auto& kit = game.config(i);
+        auto& p = game.current.p[i];
+        auto& b = game.current.p[1-i];
+        const auto& enemy = game.config(1-i);
+        double resist = enemy.champion == ChampionId::Jayce && b.form ? enemy.abilities[3].resists : 0;
+        double armor = (enemy.armor+resist)*(1-(b.shred_end > t ? b.shred_armor : 0));
+        double mr = (enemy.mr+resist)*(1-(b.shred_end > t ? b.shred_mr : 0));
+        armor *= 1-kit.armor_penetration;
+        double raw_damage = physical+magic+pure;
+        if (b.channel > t) { physical *= .50; magic *= .75; }
+        impacts[count++] = {i,physical*mit(armor),magic*mit(mr),pure,healing,drain,raw_damage,shatter,attack,passive};
+        if (kit.resource_type == Resource::Fury) p.last_combat = t;
+        if (enemy.resource_type == Resource::Fury) b.last_combat = t;
+    }
+    void slow(int i, double amount, double duration, bool decays = false) {
+        auto& p = game.current.p[i];
+        if (p.slow > t && p.slow_amount > amount && p.slow_start == 0.) return;
+        p.slow_start = decays ? t : 0.;
+        p.slow = t+duration;
+        p.slow_amount = amount;
+    }
+    void control(int i, Effect type, double duration) {
+        if (game.current.p[1-i].channel > t) return;
+        auto& timers = type == Effect::Stun ? stun : type == Effect::Charm ? charm : type == Effect::Fear ? fear
+            : type == Effect::Root ? root : knockback;
+        timers[1-i] = std::max(timers[1-i],t+duration);
+        game.emit({type,i,game.current.p[1-i].pos,game.current.p[i].pos,0,0,0,0,true,false,duration});
+    }
+    void bleed(int i) {
+        auto& p = game.current.p[i];
+        if (p.stacks_end <= t) p.stacks = 0;
+        if (p.stacks == 0) p.stack_tick = t+1.25;
+        int former = p.stacks;
+        p.stacks = p.buff_end > t ? 5 : std::min(5,p.stacks+1);
+        p.stacks_end = t+5;
+        if (former < 5 && p.stacks == 5 && p.buff_end <= t) {
+            p.buff_end = t+5;
+            game.emit({Effect::Bloodrage,i,p.pos,p.pos,0,0,0,5,true,false,5});
+        }
+    }
+    void spirit(int i) {
+        auto& p = game.current.p[i];
+        if (++p.stacks == 9) { p.stacks = 0; heal[i] += game.config(i).p_damage; }
+    }
+    void resolve_damage() {
+        for (int k = 0; k < count; ++k) {
+            auto h = impacts[k];
+            auto& p = game.current.p[h.seat];
+            auto& b = game.current.p[1-h.seat];
+            const auto& c = game.config(h.seat);
+            if (game.config(1-h.seat).champion == ChampionId::Camille) {
+                b.incoming_physical += h.physical;
+                b.incoming_magic += h.magic;
+            }
+            if (h.shatter && b.shield_phys+b.shield_magic+b.shield_all > 0) {
+                game.emit({Effect::ShieldBreak,h.seat,b.pos,p.pos,0,0,0,0,true,false,b.shield_phys+b.shield_magic+b.shield_all});
+                b.shield_phys = b.shield_magic = b.shield_all = b.shield_end = 0;
+            }
+            double absorbed = 0;
+            auto soak = [&](double& shield,double& amount) {
+                double used = std::min(shield,amount);
+                shield -= used; amount -= used; absorbed += used;
+            };
+            soak(b.shield_phys,h.physical); soak(b.shield_magic,h.magic);
+            soak(b.shield_all,h.physical); soak(b.shield_all,h.magic); soak(b.shield_all,h.pure);
+            if (absorbed > eps)
+                game.emit({Effect::ShieldAbsorb,h.seat,b.pos,p.pos,0,0,0,0,true,false,absorbed});
+            if (h.pure > eps)
+                game.emit({Effect::TrueDmg,h.seat,b.pos,p.pos,0,0,0,0,true,false,h.pure});
+            if (h.attack)
+                game.emit({h.passive ? Effect::Passive : Effect::Attack,h.seat,b.pos,p.pos,h.physical,h.magic});
+            double total = h.physical+h.magic+h.pure;
+            damage[1-h.seat] += total;
+            if (p.mark_kind == MarkKind::ZedR && p.mark_end > t) p.mark_damage += h.raw_damage;
+            double amp = c.champion == ChampionId::Aatrox && p.r_end > t ? c.r_heal : 0.;
+            heal[h.seat] += (h.healing+(c.e_heal+h.drain)*total)*(1+amp);
+        }
+    }
+};
+
+#include "mage_kits.hpp"
+#include "assassin_kits.hpp"
+
+void Game::resolve_kit(int i, Combat& combat) {
+    auto& p = current.p[i];
+    auto& b = current.p[1-i];
+    const auto& c = config(i);
+    const auto& other = config(1-i);
+    auto id = c.champion;
+    double t = combat.t;
+    double health = hp_max(i,p,t), enemy_health = hp_max(1-i,b,t);
+    bool targetable = combat.targetable(1-i);
+    Vec delta = b.pos-p.pos;
+    double distance = delta.norm();
+    auto skill_event = [&](const char* kind,bool connected,bool enhanced=false,int stage=0,Zone zone={}) {
+        emit({Effect::SkillImpact,i,connected ? b.pos : p.pos,p.pos,0,0,0,stage,connected,enhanced,0,kind,zone});
+    };
+    auto impact_zone = [&](ZoneKind kind,double radius,double inner=0.,double angle=0.) {
+        return Zone{kind,p.pos,p.cast_dir,p.pos,p.pos+p.cast_dir*radius,radius,0,inner,angle};
+    };
+    auto speed = [&](double fraction,double seconds,bool decay) {
+        p.speed_bonus = fraction; p.speed_start = t; p.speed_end = t+seconds; p.speed_decay = decay;
+    };
+    auto shot = [&](MissileKind kind,const Ability& spell,double raw,bool tracking = false) {
+        Vec direction = tracking ? delta.unit() : p.cast_dir;
+        Vec target = tracking ? b.pos : p.pos+direction*spell.range;
+        return launch(i,{kind,p.pos,direction,p.pos,target,tracking ? spell.range*1.5 : spell.range,
+            spell.speed,spell.radius,raw,0,false,false,false,tracking});
+    };
+
+    if (id == ChampionId::Darius && p.stacks) {
+        if (t > p.stacks_end+eps) p.stacks = 0;
+        else if (ready(p.stack_tick,t)) {
+            p.stack_tick += 1.25;
+            combat.hit(i,p.stacks*(c.p_damage+c.p_ad*bonus_ad(i,p,t))/4,0);
+        }
+    }
+    if (p.q_window <= t && p.q_stage) { p.q_stage = 0; p.q_window = p.q_next = 0; }
+    if (p.r_charges && p.r_end <= t) p.r_charges = 0;
+    if (id != ChampionId::Syndra && p.w_charges && p.boost_end <= t) p.w_charges = 0;
+    if (p.dash_skill == Hook && !p.dash) {
+        p.dash_skill = OrdinaryDash;
+        if ((p.pos-p.dash_goal).norm2() <= eps) p.e_window = p.wall_hang = t+1;
+    }
+    if (p.dash_skill == FirstSlice || p.dash_skill == SecondSlice || p.dash_skill == FurySlice || p.dash_skill == WallJump) {
+        const auto& e = c.abilities[2];
+        double radius = body(i,p,t)+body(1-i,b,t);
+        bool connected = targetable && !p.dash_hit && segment_dist2({},combat.old[i]-combat.old[1-i],p.pos-b.pos) <= radius*radius;
+        if (connected) {
+            bool fury = p.dash_skill == FurySlice;
+            bool wall = p.dash_skill == WallJump;
+            double raw = fury ? e.empowered_damage+e.empowered_ad*bonus_ad(i,p,t)
+                : e.damage+e.ad*ad(i,p,t)+e.bonus_ad*bonus_ad(i,p,t);
+            combat.hit(i,raw,0);
+            p.dash_hit = true;
+            if (wall) {
+                combat.control(i,Effect::Stun,e.duration); p.boost_end = t+5;
+                p.dash = false;
+            } else {
+                if (p.dash_skill == FirstSlice) p.e_window = t+e.duration;
+                if (!fury) empower_fury(p,t,10,health);
+                else {
+                    b.shred_armor = .25; b.shred_mr = 0.; b.shred_end = t+4;
+                    emit({Effect::ArmorShred,i,b.pos,p.pos,0,0,0,2,true,false,.25,"renekton_e"});
+                }
+            }
+            skill_event(wall ? "camille_hook" : "renekton_e",true,fury,p.dash_skill == FirstSlice ? 1 : 2);
+        }
+        if (!p.dash) p.dash_skill = OrdinaryDash;
+    }
+    if (p.dash_skill == HammerLeap && !p.dash) {
+        p.dash_skill = OrdinaryDash;
+        const auto& q = c.abilities[4];
+        bool connected = targetable && distance <= q.radius+body(1-i,b,t);
+        if (connected) {
+            combat.hit(i,q.damage+q.ad*ad(i,p,t),0);
+            combat.slow(1-i,q.fraction,q.duration);
+            ++stats[Q1_HIT];
+        }
+        skill_event("jayce_hammer_q",connected);
+    }
+    if (p.dash_skill == SpiritRush && !p.dash) {
+        p.dash_skill = OrdinaryDash;
+        const auto& r = c.abilities[3];
+        if (targetable && visible(1-i,b,t) && distance <= r.radius) {
+            auto bolt = r;
+            bolt.range = r.radius; bolt.radius = 22;
+            shot(MissileKind::AhriR,bolt,r.damage,true);
+        }
+    }
+    if (p.aura_end > t && ready(p.aura_tick,t)) {
+        bool storm = id == ChampionId::Renekton;
+        const auto& aura = c.abilities[storm ? 3 : 5];
+        p.aura_tick += .5;
+        if (targetable && distance <= aura.radius+body(1-i,b,t)) combat.hit(i,0,aura.damage/2);
+        if (storm) p.resource = std::min(c.resource_max,p.resource+2.5);
+    }
+    if (p.aa_windup > 0 && ready(p.aa_windup,t)) {
+        p.aa_windup = 0;
+        double range = this->range(i,p,b,t,t)+c.aa_leash;
+        bool connected = targetable && visible(1-i,b,t) && distance <= range;
+        if (visual) visual->swings[i] = {p.face,b.pos,t,t+.32,p.aa_empowered,connected};
+        double kit_magic = 0;
+        if (connected && mage_kit(id) && c.aa_missile_speed <= 0) mage_basic(i,combat,kit_magic);
+        int boost = std::exchange(p.aa_boost,Plain);
+        p.aa_boost_end = 0;
+        if (connected) {
+            double physical = ad(i,p,t), magic = kit_magic, pure = 0;
+            if (assassin_kit(id)) assassin_basic(i,combat,boost,magic);
+            bool shatter = boost == ChargedFuryStrike;
+            if (id == ChampionId::Darius) {
+                if (boost == HeavyStrike) {
+                    physical *= 1+c.abilities[1].fraction;
+                    combat.slow(1-i,.90,c.abilities[1].duration);
+                }
+                combat.bleed(i);
+            }
+            if (id == ChampionId::Renekton) {
+                bool ravage = boost == FuryStrike || shatter;
+                if (ravage) {
+                    const auto& w = c.abilities[1];
+                    physical = w.damage+w.ad*physical;
+                    if (shatter) physical *= 1.55;
+                    combat.control(i,Effect::Stun,w.duration*(shatter ? 2 : 1));
+                    skill_event("renekton_w",true,shatter,shatter ? 3 : 2);
+                }
+                if (!shatter) empower_fury(p,t,ravage ? 10 : 5,health);
+            }
+            if (id == ChampionId::Camille) {
+                if (ready(p.p_ready,t)) {
+                    p.shield_phys = p.shield_magic = 0;
+                    double shield = health*c.p_heal;
+                    bool magic_primary = p.incoming_magic == p.incoming_physical
+                        ? other.champion == ChampionId::Ahri : p.incoming_magic > p.incoming_physical;
+                    if (magic_primary) p.shield_magic = shield;
+                    else p.shield_phys = shield;
+                    p.shield_end = t+2; p.p_ready = t+c.p_cd;
+                    ++stats[PASSIVE_HIT];
+                    skill_event("camille_shield",true);
+                }
+                if (boost == BladeFirst || boost == BladeSecond || boost == BladeTrue) {
+                    const auto& q = c.abilities[0];
+                    physical *= 1+q.ad*(boost == BladeTrue ? 2 : 1);
+                    if (boost == BladeTrue) { pure = q.fraction*physical; physical -= pure; }
+                    if (boost == BladeFirst) { p.q_stage = 1; p.q_next = t+1.5; p.q_window = t+q.duration; }
+                    speed(q.move_speed,1,false);
+                    ++stats[Q1_HIT+(boost == BladeFirst ? 0 : 1)];
+                    skill_event("camille_q",true,boost == BladeTrue,boost == BladeFirst ? 1 : 2);
+                }
+                if (p.cage_end > t) magic += c.abilities[3].damage+c.abilities[3].fraction*b.hp;
+            }
+            if (id == ChampionId::Jayce) {
+                if (p.form) p.resource = std::min(c.resource_max,p.resource+c.abilities[5].mana_on_hit);
+                if (boost == HammerHit) magic += c.p_damage;
+                if (!p.form && p.w_charges) { physical *= c.abilities[1].fraction; --p.w_charges; }
+            }
+            if (c.aa_missile_speed > 0 && !p.form) {
+                const auto& attack = Ability{1,0,0,attack_range(i,p,t)+2*c.body,13,c.aa_missile_speed};
+                if (auto* launched = shot(MissileKind::RangedAA,attack,physical,true))
+                    launched->sunders = boost == CannonSunder;
+            } else if (boost == FuryStrike || shatter) {
+                ++stats[AA_HIT];
+                int strikes = shatter ? 3 : 2;
+                for (int strike = 0; strike < strikes; ++strike)
+                    combat.hit(i,physical/strikes,0,0,0,shatter && strike == 0,true);
+            } else {
+                ++stats[AA_HIT];
+                combat.hit(i,physical,magic,pure,0,false,true);
+            }
+        }
+    }
+    if (mage_kit(id)) { resolve_mage(i,combat); return; }
+    if (assassin_kit(id)) { resolve_assassin(i,combat); return; }
+    if (p.cast == NOOP || !ready(p.cast_end,t)) return;
+    int cmd = std::exchange(p.cast,NOOP);
+    const auto& spell = ability(i,p,cmd);
+    double raw = spell.damage+spell.ad*ad(i,p,t)+spell.bonus_ad*bonus_ad(i,p,t);
+    double enemy_body = body(1-i,b,t);
+    if (id == ChampionId::Darius) {
+        if (cmd == Q) {
+            bool hit = targetable && distance <= spell.range;
+            bool outer = hit && distance >= spell.inner;
+            if (hit) {
+                combat.hit(i,raw*(outer ? 1 : .35),0,0,outer ? spell.fraction*(health-p.hp) : 0);
+                ++stats[Q1_HIT];
+                if (outer) { ++stats[Q1_SWEET]; combat.bleed(i); }
+            }
+            skill_event("darius_q",hit,outer,0,impact_zone(ZoneKind::DariusQ,spell.range,spell.inner));
+        } else if (cmd == E) {
+            bool hit = targetable && in_cone(delta,p.cast_dir,spell,enemy_body);
+            if (hit) {
+                combat.pulled[1-i] = true; combat.pull_speed[1-i] = 1500;
+                combat.anchors[1-i] = clamp(1-i,p.pos+delta.unit()*155);
+                combat.airborne[1-i] = t+spell.duration;
+                combat.slow(1-i,.40,1);
+            }
+            skill_event("darius_e",hit,false,0,impact_zone(ZoneKind::DariusE,spell.range,0,spell.angle));
+        } else if (cmd == R && targetable) {
+            combat.hit(i,0,0,raw*(1+.2*p.stacks));
+            combat.bleed(i);
+            skill_event("darius_r",true);
+        }
+    } else if (id == ChampionId::Renekton && cmd == Q) {
+        double radius = renekton_q_radius(c,p,t);
+        bool hit = targetable && distance <= radius+enemy_body;
+        if (hit) {
+            double bonus = bonus_ad(i,p,t);
+            double damage = p.cast_empowered ? spell.empowered_damage+spell.empowered_ad*bonus : raw;
+            double heal = (spell.damage*spell.fraction+.17*bonus)*(p.cast_empowered ? 3 : 1);
+            combat.hit(i,damage,0,0,std::min(health-p.hp,heal));
+            if (!p.cast_empowered) empower_fury(p,t,10,health);
+            ++stats[Q1_HIT];
+        }
+        skill_event("renekton_q",hit,p.cast_empowered,0,impact_zone(ZoneKind::RenektonQ,radius));
+    } else if (id == ChampionId::Camille && cmd == W) {
+        bool hit = targetable && in_cone(delta,p.cast_dir,spell,enemy_body), outer = hit && distance >= spell.inner;
+        if (hit) {
+            double bonus = outer ? enemy_health*spell.fraction : 0;
+            combat.hit(i,raw+bonus,0,0,0,false,false,false,bonus > 0 ? bonus/(raw+bonus) : 0.);
+            if (outer) combat.slow(1-i,.80,spell.duration,true);
+        }
+        skill_event("camille_w",hit,outer,0,impact_zone(ZoneKind::CamilleW,spell.range,spell.inner,spell.angle));
+    } else if (id == ChampionId::Ahri) {
+        if (cmd == Q) shot(MissileKind::AhriQ,spell,raw);
+        if (cmd == E) shot(MissileKind::AhriE,spell,raw);
+        if (cmd == W) {
+            speed(spell.fraction,spell.duration,true);
+            for (int k = 0; k < 3; ++k) {
+                Vec direction = bearing(k*tau/3);
+                if (auto* spirit = launch(i,{MissileKind::AhriW,p.pos+direction*57,direction,p.pos,b.pos,
+                    std::max(spell.range,spell.bonus_range)*1.5,spell.speed*(1-.18*k),spell.radius,
+                    k ? raw*spell.repeat_damage : raw})) {
+                    spirit->activate = t+.08*(k+1);
+                    spirit->expires = t+spell.duration;
+                }
+            }
+            skill_event("ahri_w",targetable && distance <= fox_fire_range(spell,p,t));
+        }
+    } else if (id == ChampionId::Jayce) {
+        if (!p.form && cmd == Q) shot(MissileKind::JayceQ,spell,raw);
+        if (cmd == W && !p.form) {
+            p.w_charges = 3; p.boost_end = t+spell.duration; p.aa_ready = t;
+        }
+        if (cmd == W && p.form) {
+            p.aura_end = t+spell.duration; p.aura_tick = t+.5;
+        }
+        if (cmd == E && p.form && targetable) {
+            combat.hit(i,0,spell.damage+enemy_health*spell.fraction);
+            combat.control(i,Effect::Knockback,spell.duration);
+            combat.pulled[1-i] = true; combat.pull_speed[1-i] = spell.knockback/spell.duration;
+            combat.anchors[1-i] = clamp(1-i,b.pos+delta.unit()*spell.knockback);
+            skill_event("jayce_hammer_e",true);
+        }
+    }
+}
+
+void Game::resolve_projectiles(int i, Combat& combat) {
+    auto& p = current.p[i];
+    auto& b = current.p[1-i];
+    const auto& kit = config(i);
+    if (mage_kit(kit.champion)) resolve_mage_projectiles(i,combat);
+    if (assassin_kit(kit.champion)) resolve_assassin_projectiles(i,combat);
+    double t = combat.t;
+    double enemy_body = body(1-i,b,t);
+    for (auto& shot : current.projectiles[i]) {
+        MissileKind kind = shot.kind;
+        if (kind == MissileKind::None || kind >= MissileKind::AkaliE) continue;
+        if (shot.expires > 0 && shot.expires <= t) { shot = {}; continue; }
+        if (kind == MissileKind::AhriW && !shot.tracking) {
+            Vec rotation = bearing(c.dt()*7);
+            shot.dir = shot.dir*rotation.x+shot.dir.left()*rotation.y;
+            shot.pos = p.pos+shot.dir*57;
+            shot.to = b.pos;
+            if (shot.activate > t || !combat.targetable(1-i) || !visible(1-i,b,t) ||
+                (b.pos-p.pos).norm() > fox_fire_range(kit.abilities[1],p,t))
+                continue;
+            shot.tracking = true;
+            shot.from = shot.pos;
+        }
+        double step = std::min(shot.left,shot.speed*c.dt());
+        if (shot.tracking || shot.returning) {
+            shot.to = shot.returning ? p.pos : b.pos;
+            Vec delta = shot.to-shot.pos;
+            if (delta.norm2() > eps) shot.dir = delta.unit();
+            step = std::min(step,delta.norm());
+        }
+        Vec next = shot.pos+shot.dir*step;
+        if (kind == MissileKind::JayceQ && !shot.accelerated && p.gate_end > t &&
+            crosses_gate(shot.pos,next,p.gate_pos,p.gate_dir,kit.abilities[2].radius)) {
+            shot.accelerated = true;
+            shot.left = 1600-(shot.pos-shot.from).norm();
+            shot.speed = kit.abilities[0].empowered_speed;
+            shot.damage *= 1.4;
+            shot.radius = kit.abilities[0].empowered_radius;
+            shot.to = shot.from+shot.dir*1600;
+        }
+        // Relative sweep prevents a crossing target from bypassing a projectile between frames.
+        double projectile_radius = (kind == MissileKind::JayceQ ? kit.abilities[0].line_width : shot.radius)+enemy_body;
+        bool collision = segment_dist2({},shot.pos-combat.old[1-i],next-b.pos) <= projectile_radius*projectile_radius;
+        bool hit = collision && combat.targetable(1-i);
+        shot.pos = next;
+        shot.left -= step;
+        if (kind == MissileKind::AhriQ) {
+            if (hit && !shot.hit) {
+                combat.hit(i,0,shot.returning ? 0 : shot.damage,shot.returning ? shot.damage : 0);
+                combat.spirit(i);
+                ++stats[Q1_HIT];
+                shot.hit = true;
+                emit({Effect::ProjectileImpact,i,b.pos,shot.from,0,0,0,shot.returning ? 2 : 1,true,shot.returning,
+                    shot.damage,"ahri_q"});
+            }
+            if (shot.returning && ((p.pos-next).norm2() <= 16*16 || shot.left <= eps)) shot = {};
+            else if (!shot.returning && shot.left <= eps) {
+                shot.returning = true; shot.hit = false; shot.left = 4*c.radius;
+                shot.to = p.pos; shot.dir = (p.pos-next).unit(); shot.speed *= 1.22;
+            }
+            continue;
+        }
+        bool expire = shot.left <= eps || (shot.tracking && (shot.to-next).norm2() <= eps);
+        if (kind == MissileKind::JayceQ && (hit || expire)) {
+            hit = combat.targetable(1-i) && (b.pos-next).norm2() <= (shot.radius+enemy_body)*(shot.radius+enemy_body);
+            if (hit) { combat.hit(i,shot.damage,0); ++stats[Q1_HIT]; }
+            emit({Effect::ProjectileImpact,i,next,shot.from,0,0,0,0,hit,shot.accelerated,shot.radius,"jayce_q"});
+            shot = {};
+        } else if (hit) {
+            bool attack = kind == MissileKind::RangedAA;
+            if (attack) {
+                if (mage_kit(kit.champion)) mage_basic(i,combat,shot.magic);
+                combat.hit(i,shot.damage,shot.magic,0,0,false,true);
+                ++stats[AA_HIT];
+                if (kit.champion == ChampionId::Ahri) p.extra_end = t+3;
+                if (shot.sunders) { b.shred_end = t+5; b.shred_armor = b.shred_mr = kit.abilities[3].fraction; }
+            } else {
+                combat.hit(i,0,shot.damage);
+                combat.spirit(i);
+                if (kind == MissileKind::AhriE) {
+                    combat.control(i,Effect::Charm,kit.abilities[2].duration);
+                    p.extra_end = t+3;
+                }
+            }
+            emit({Effect::ProjectileImpact,i,b.pos,shot.from,0,0,0,0,true,false,shot.radius,
+                missile_names[static_cast<int>(kind)]});
+            shot = {};
+        } else if (expire) shot = {};
+    }
+}
+
+std::array<Zone,zone_slots> Game::zones(const Frame& frame, int i, double t) const {
+    const auto& p = frame.p[i];
+    const auto& c = config(i);
+    std::array<Zone,zone_slots> result{};
+    int slot = 0;
+    auto add = [&](Zone z) { if (slot < zone_slots) result[slot++] = z; };
+    auto cast_zone = [&](ZoneKind kind,int cmd) {
+        if (p.cast != cmd) return;
+        const auto& spell = c.abilities[cmd-Q];
+        add({kind,p.pos,p.cast_dir,p.pos,p.pos+p.cast_dir*spell.range,spell.range,rem(p.cast_end,t),spell.inner,spell.angle});
+    };
+    switch (c.champion) {
+        case ChampionId::Aatrox: {
+            const auto& w = frame.tether[i];
+            if (w.end > t) add({ZoneKind::AatroxTether,w.anchor,w.dir,w.anchor,w.anchor+w.dir*c.w_front,c.w_front,rem(w.end,t)});
+            break;
+        }
+        case ChampionId::Darius:
+            cast_zone(ZoneKind::DariusQ,Q);
+            cast_zone(ZoneKind::DariusE,E);
+            break;
+        case ChampionId::Camille:
+            cast_zone(ZoneKind::CamilleW,W);
+            if (p.cage_end > t)
+                add({ZoneKind::CamilleCage,p.cage_center,{},p.cage_center,p.cage_center,c.abilities[3].radius,rem(p.cage_end,t)});
+            if ((p.dash_skill == Hook && p.dash) || p.wall_hang > t)
+                add({ZoneKind::CamilleHook,p.pos,(p.hook_point-p.pos).unit(),p.pos,p.hook_point,0,
+                    p.dash ? .1 : rem(p.wall_hang,t)});
+            break;
+        case ChampionId::Renekton:
+            if (p.cast == Q) {
+                double radius = renekton_q_radius(c,p,t);
+                add({ZoneKind::RenektonQ,p.pos,p.cast_dir,p.pos,p.pos+p.cast_dir*radius,radius,rem(p.cast_end,t)});
+            }
+            if (p.aura_end > t) add({ZoneKind::RenektonStorm,p.pos,p.face,p.pos,p.pos,c.abilities[3].radius,rem(p.aura_end,t)});
+            break;
+        case ChampionId::Jayce:
+            if (p.gate_end > t) {
+                double width = c.abilities[2].radius;
+                Vec side = p.gate_dir.left()*width;
+                add({ZoneKind::JayceGate,p.gate_pos,p.gate_dir,p.gate_pos-side,p.gate_pos+side,width,rem(p.gate_end,t)});
+            }
+            if (p.aura_end > t) add({ZoneKind::JayceField,p.pos,p.face,p.pos,p.pos,c.abilities[5].radius,rem(p.aura_end,t)});
+            break;
+        case ChampionId::Akali:
+            cast_zone(ZoneKind::AkaliQ,Q);
+            break;
+        case ChampionId::Syndra:
+            cast_zone(ZoneKind::SyndraE,E);
+            break;
+        case ChampionId::Irelia:
+            if (p.cast == W) {
+                const auto& spell = c.abilities[1];
+                add({ZoneKind::IreliaW,p.pos,p.cast_dir,p.pos,p.pos+p.cast_dir*spell.range,spell.radius,rem(p.cast_end,t)});
+            }
+            break;
+        default:
+            break;
+    }
+    return result;
+}
+
 void Game::tick() {
     ++clock.tick;
     double t = now(), before = t-c.dt();
-    std::array<Vec,2> old{};
-    for (int i = 0; i < 2; ++i) old[i] = current.p[i].pos;
+    std::array<Vec,2> old{current.p[0].pos,current.p[1].pos};
+    Combat combat{*this,t,old};
+    std::array<bool,2> target_dash_arrival{};
     for (int i = 0; i < 2; ++i) {
         auto& p = current.p[i];
         auto& b = current.p[1-i];
+        const auto& kit = config(i);
+        if (p.shield_end <= t) p.shield_phys = p.shield_magic = p.shield_all = 0;
+        if (kit.resource_type == Resource::Mana)
+            p.resource = std::min(kit.resource_max,p.resource+kit.resource_regen*c.dt()/5);
+        if (kit.resource_type == Resource::Energy)
+            p.resource = std::min(kit.resource_max,p.resource+kit.resource_regen*c.dt());
+        if (kit.resource_type == Resource::Fury && p.last_combat+7 < t && p.r_end <= t)
+            p.resource = std::max(0.,p.resource-kit.resource_regen*c.dt());
         if (p.pull) {
             Vec d = p.pull_goal-p.pos;
-            double step = c.w_pull*c.dt();
+            double step = p.pull_speed*c.dt();
+            if (p.pull_speed <= 0.) step = d.norm();
             p.pull = d.norm2() > (step+eps)*(step+eps);
             p.pos = p.pull ? p.pos+d.unit()*step : p.pull_goal;
-        } else if (locked(p,before)) {
+        } else if (p.fear > before && p.root <= before) {
             p.dash = false;
+            p.dash_skill = OrdinaryDash;
+            p.face = (p.pos-old[1-i]).unit();
+            p.pos = clamp(i,p.pos+p.face*(.60*ms(i,p,before)*c.dt()));
+        } else if (p.charm > before && p.root <= before) {
+            p.dash = false;
+            p.dash_skill = OrdinaryDash;
+            Vec d = old[1-i]-p.pos;
+            double step = .35*ms(i,p,before)*c.dt();
+            if (d.norm2() > eps) p.face = d.unit();
+            p.pos = clamp(i,p.pos+p.face*std::min(step,d.norm()));
+        } else if (locked(p,before) || p.root > before || p.channel > before) {
+            p.dash = false;
+            p.dash_skill = OrdinaryDash;
         } else if (p.dash) {
+            if (p.dash_skill == TargetedDash) {
+                double separation = kit.pathing+config(1-i).pathing;
+                Vec direction = old[1-i]-p.pos;
+                double travel = std::max(0.,direction.norm()-separation);
+                p.dash_goal = p.trail_to = clamp(i,p.pos+direction.unit()*travel);
+            }
             Vec d = p.dash_goal-p.pos;
-            double step = c.e_speed*c.dt();
+            double step = (new_kit(kit) ? p.dash_speed : kit.e_speed)*c.dt();
             p.dash = d.norm2() > (step+eps)*(step+eps);
             p.pos = p.dash ? p.pos+d.unit()*step : p.dash_goal;
-        } else if ((p.cast == NOOP || p.cast == R) && p.aa_windup == 0 && p.motion != NOOP) {
-            Vec target = p.motion == CHASE ? old[1-i] : p.goal;
+            if (p.dash_skill == TargetedDash && !p.dash) target_dash_arrival[i] = true;
+        } else if ((p.cast == NOOP || (!new_kit(kit) && p.cast == R) || mobile_cast(kit,p)) &&
+                   p.aa_windup == 0 && p.motion != NOOP && p.wall_hang <= before) {
+            bool seen = visible(1-i,b,before);
+            Vec target = p.motion == CHASE ? (seen ? old[1-i] : b.seen_pos) : p.goal;
             Vec d = target-p.pos;
-            double step = ms(p,before)*c.dt();
+            double step = ms(i,p,before)*c.dt();
             bool seeks_attack = p.motion == CHASE || p.motion == ATTACK_MOVE;
-            if (seeks_attack && (old[1-i]-p.pos).norm() <= range(p,b,before)) {
+            if (seeks_attack && seen && ready(b.untargetable,before) && (old[1-i]-p.pos).norm() <= range(i,p,b,before,before)) {
                 if (p.cast == NOOP && ready(p.aa_ready,before)) start_attack(i,before);
             } else {
                 if (p.motion == MOVE) d = p.move*step;
                 if (d.norm2() > eps) p.face = d.unit();
-                p.pos = clamp(p.pos+(d.norm2() > step*step ? p.face*step : d));
+                p.pos = clamp(i,p.pos+(d.norm2() > step*step ? p.face*step : d));
             }
         }
+        if (!p.gate_used && p.gate_end > t && crosses_gate(old[i],p.pos,p.gate_pos,p.gate_dir,kit.abilities[2].radius)) {
+            p.gate_used = true; p.speed_start = t; p.speed_end = t+3;
+            p.speed_bonus = kit.abilities[2].fraction; p.speed_decay = true;
+        }
+    }
+    // Spend any remaining movement on the target's new position before confirming arrival.
+    const std::array<Vec,2> moved{current.p[0].pos,current.p[1].pos};
+    for (int i = 0; i < 2; ++i) if (target_dash_arrival[i]) {
+        auto& p = current.p[i];
+        double reach = config(i).pathing+config(1-i).pathing;
+        Vec direction = moved[1-i]-old[i];
+        double travel = std::max(0.,direction.norm()-reach);
+        double step = p.dash_speed*c.dt();
+        p.dash_goal = p.trail_to = clamp(i,old[i]+direction.unit()*travel);
+        p.pos = clamp(i,old[i]+direction.unit()*std::min(travel,step));
+    }
+    for (int i = 0; i < 2; ++i) if (target_dash_arrival[i]) {
+        auto& p = current.p[i];
+        const auto& b = current.p[1-i];
+        double reach = config(i).pathing+config(1-i).pathing+eps;
+        p.dash_hit = (p.pos-b.pos).norm2() <= reach*reach;
+        p.dash = !p.dash_hit;
     }
     auto& a = current.p[0];
     auto& b = current.p[1];
+    conceal(0,t);
+    conceal(1,t);
     Vec separation = b.pos-a.pos;
-    if (a.r_end <= t && b.r_end <= t && separation.norm2() < 4*c.pathing*c.pathing) {
-        Vec diff = (separation.norm2() > eps ? separation.unit() : a.face)*(c.pathing-separation.norm()/2);
-        a.pos = clamp(a.pos-diff);
-        b.pos = clamp(b.pos+diff);
+    bool phased = (!new_kit(config(0)) && a.r_end > t) || (!new_kit(config(1)) && b.r_end > t)
+        || a.dash || b.dash || target_dash_arrival[0] || target_dash_arrival[1]
+        || a.untargetable > t || b.untargetable > t || a.wall_hang > t || b.wall_hang > t
+        || !visible(0,a,t) || !visible(1,b,t);
+    // Aatrox mirror retains its existing collision behavior even during an E dash.
+    if (!new_kit(config(0)) && !new_kit(config(1))) phased = a.r_end > t || b.r_end > t;
+    double separation_limit = config(0).pathing+config(1).pathing;
+    if (!phased && separation.norm2() < separation_limit*separation_limit) {
+        Vec diff = (separation.norm2() > eps ? separation.unit() : a.face)*((separation_limit-separation.norm())/2);
+        a.pos = clamp(0,a.pos-diff);
+        b.pos = clamp(1,b.pos+diff);
     }
 
-    std::array<double,2> damage{}, heal{}, airborne{};
-    std::array<bool,2> pulled{};
-    std::array<Vec,2> anchors{};
-    auto hit = [&](int i, double physical, double magic, double passive_heal, bool sweet) {
-        auto& p = current.p[i];
-        double total = physical*mit(c.armor)+magic*mit(c.mr);
-        damage[1-i] += total;
-        heal[i] += (c.e_heal*total+passive_heal)*(1+(p.r_end > t ? c.r_heal : 0));
-        p.p_ready = std::max(t,p.p_ready-(sweet ? c.p_sweet : c.p_reduce));
-    };
     for (int i = 0; i < 2; ++i) {
         auto& p = current.p[i];
-        if (p.cast == R && ready(p.cast_end,t)) {
+        auto& b = current.p[1-i];
+        const auto& kit = config(i);
+        if (p.cast != R || !ready(p.cast_end,t)) continue;
+        if (kit.champion == ChampionId::Aatrox || kit.champion == ChampionId::Renekton) {
             p.r_start = t;
-            p.r_end = t+c.r_duration;
+            p.r_end = t+kit.r_duration;
             p.cast = NOOP;
-            if (visual) visual->events.push_back({Effect::Ultimate,i,p.pos});
+            emit({Effect::Ultimate,i,p.pos});
+            if (kit.champion == ChampionId::Renekton) {
+                p.hp += 300;
+                p.resource = std::min(kit.resource_max,p.resource+20);
+                p.aura_end = p.r_end; p.aura_tick = t+.5;
+                p.pos = clamp(i,p.pos);
+            }
+        } else if (kit.champion == ChampionId::Camille) {
+            p.cast = NOOP;
+            if (combat.targetable(1-i)) {
+                Vec direction = (b.pos-p.pos).unit();
+                p.pos = clamp(i,b.pos-direction*130);
+                p.cage_center = b.pos; p.cage_end = t+kit.abilities[3].duration;
+                emit({Effect::Ultimate,i,p.pos});
+            }
         }
     }
     for (int i = 0; i < 2; ++i) {
         auto& p = current.p[i];
+        double apothem = config(i).abilities[3].radius*std::cos(tau/12);
+        if (p.cage_end > t && hex_projection(p.pos-p.cage_center) > apothem+eps) p.cage_end = 0;
+    }
+    for (int i = 0; i < 2; ++i) {
+        auto& p = current.p[i];
+        p.caged_end = current.p[1-i].cage_end;
+        if (p.caged_end > t || config(i).champion == ChampionId::Renekton) p.pos = clamp(i,p.pos);
+        p.velocity = (p.pos-old[i])*c.hz;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (new_kit(config(i))) {
+            resolve_projectiles(i,combat);
+            resolve_kit(i,combat);
+            continue;
+        }
+        auto& p = current.p[i];
         auto& other = current.p[1-i];
+        const auto& c = config(i);
+        const auto& enemy = config(1-i);
+        auto hit = [&](double physical, double magic, double passive_heal, bool sweet) {
+            combat.hit(i,physical,magic,0,passive_heal);
+            p.p_ready = std::max(t,p.p_ready-(sweet ? c.p_sweet : c.p_reduce));
+        };
         auto& missile = current.missile[i];
         auto& tether = current.tether[i];
-        p.velocity = (p.pos-old[i])*c.hz;
         if (p.cast == Q && ready(p.cast_end,t)) {
             Vec d = other.pos-p.pos;
             int stage = p.q_stage;
-            int q_result = q_hit(c,stage,{d.dot(p.cast_dir),p.cast_dir.cross(d)},c.body*(other.r_end > t ? c.r_size : 1));
+            int q_result = combat.targetable(1-i) ? q_hit(c,stage,{d.dot(p.cast_dir),p.cast_dir.cross(d)},body(1-i,other,t)) : 0;
             bool sweet = q_result == 2;
-            double raw = (c.q_damage+c.q_ad*ad(p,t))*(1+c.q_ramp*stage)*(1+(sweet ? c.q_sweet : 0));
+            double raw = (c.q_damage+c.q_ad*ad(i,p,t))*(1+c.q_ramp*stage)*(1+(sweet ? c.q_sweet : 0));
             if (q_result) {
-                hit(i,raw,0,0,sweet);
+                hit(raw,0,0,sweet);
                 ++stats[Q1_HIT+stage];
                 if (sweet) {
                     ++stats[Q1_SWEET+stage];
-                    airborne[1-i] = t+c.q_air;
+                    combat.airborne[1-i] = t+c.q_air;
                 }
             }
             if (visual) {
                 double center = stage == 0 ? c.q1_length/2 : stage == 1 ? (c.q2_front-c.q2_back)/2 : c.q3_offset;
                 Vec impact = q_result ? other.pos : p.pos+p.cast_dir*center;
-                visual->events.push_back({Effect::QImpact,i,impact,{},q_result ? raw*mit(c.armor) : 0,
+                visual->events.push_back({Effect::QImpact,i,impact,{},q_result ? raw*mit(enemy.armor) : 0,
                                           0,0,stage+1,q_result != 0,sweet});
             }
             p.impact_pos = p.pos;
@@ -359,8 +1335,8 @@ void Game::tick() {
         if (p.aa_windup > 0 && ready(p.aa_windup,t)) {
             p.aa_windup = 0;
             double r = c.aa_range + (p.aa_empowered ? c.p_range : 0) + c.aa_leash
-                + c.body*((p.r_end > t ? c.r_size : 1.)+(other.r_end > t ? c.r_size : 1.));
-            bool connected = (other.pos-p.pos).norm2() <= r*r;
+                + (c.body == enemy.body ? c.body*((p.r_end > t ? c.r_size : 1.)+(other.r_end > t ? enemy.r_size : 1.)) : body(i,p,t)+body(1-i,other,t));
+            bool connected = combat.targetable(1-i) && visible(1-i,other,t) && (other.pos-p.pos).norm2() <= r*r;
             if (visual) visual->swings[i] = {p.face,other.pos,t,t+.32,p.aa_empowered,connected};
             if (connected) {
                 double magic = p.aa_empowered ? c.p_damage*c.hp : 0.;
@@ -369,41 +1345,42 @@ void Game::tick() {
                     ++stats[PASSIVE_HIT];
                 }
                 ++stats[AA_HIT];
-                double physical = ad(p,t), passive_heal = magic*mit(c.mr)*c.p_heal;
-                hit(i,physical,magic,passive_heal,false);
+                double physical = ad(i,p,t), passive_heal = magic*mit(enemy.mr)*c.p_heal;
+                hit(physical,magic,passive_heal,false);
                 if (visual) visual->events.push_back({p.aa_empowered ? Effect::Passive : Effect::Attack,i,other.pos,p.pos,
-                    physical*mit(c.armor),magic*mit(c.mr),passive_heal*(1+(p.r_end > t ? c.r_heal : 0))});
+                    physical*mit(enemy.armor),magic*mit(enemy.mr),passive_heal*(1+(p.r_end > t ? c.r_heal : 0))});
             }
         }
-        double w_damage = c.w_damage+c.w_ad*ad(p,t);
+        double w_damage = c.w_damage+c.w_ad*ad(i,p,t);
         if (tether.end > 0) {
             Vec d = other.pos-tether.anchor;
             double x = d.dot(tether.dir), y = tether.dir.cross(d);
-            if (!intersects({x,y},tether_shape(c),0.)) {
+            if (!combat.targetable(1-i) || !intersects({x,y},tether_shape(c),0.)) {
                 tether.end = 0;
                 ++stats[W_ESCAPE];
                 if (visual) visual->events.push_back({Effect::WEscape,i,other.pos,tether.anchor});
             } else if (ready(tether.end,t)) {
                 tether.end = 0;
-                pulled[1-i] = true;
-                anchors[1-i] = tether.anchor;
-                hit(i,w_damage,0,0,false);
+                combat.pulled[1-i] = true;
+                combat.pull_speed[1-i] = c.w_pull;
+                combat.anchors[1-i] = tether.anchor;
+                hit(w_damage,0,0,false);
                 ++stats[W_PULL];
-                if (visual) visual->events.push_back({Effect::WPull,i,other.pos,tether.anchor,w_damage*mit(c.armor)});
+                if (visual) visual->events.push_back({Effect::WPull,i,other.pos,tether.anchor,w_damage*mit(enemy.armor)});
             }
         }
         if (missile.left > 0) {
             double step = std::min(missile.left,c.w_speed*c.dt());
             Vec next = missile.pos+missile.dir*step;
             // Relative sweep accounts for a moving target within the same tick.
-            double radius = c.w_width+c.body*(other.r_end > t ? c.r_size : 1.);
-            if (segment_dist2({},missile.pos-old[1-i],next-other.pos) <= radius*radius) {
-                hit(i,w_damage,0,0,false);
+            double radius = c.w_width+body(1-i,other,t);
+            if (combat.targetable(1-i) && segment_dist2({},missile.pos-old[1-i],next-other.pos) <= radius*radius) {
+                hit(w_damage,0,0,false);
                 missile.left = 0;
-                other.slow = t+c.w_tether;
+                combat.slow(1-i,c.w_slow,c.w_tether);
                 tether = {other.pos,missile.dir,t+c.w_tether};
                 ++stats[W_HIT];
-                if (visual) visual->events.push_back({Effect::WHit,i,other.pos,p.pos,w_damage*mit(c.armor)});
+                if (visual) visual->events.push_back({Effect::WHit,i,other.pos,p.pos,w_damage*mit(enemy.armor)});
             } else {
                 missile.pos = next;
                 missile.left -= step;
@@ -414,28 +1391,53 @@ void Game::tick() {
             p.cast = NOOP;
         }
     }
+    combat.resolve_damage();
     for (int i = 0; i < 2; ++i) {
         auto& p = current.p[i];
-        if (pulled[i]) {
-            p.pull_goal = anchors[i];
-            p.pull = (anchors[i]-p.pos).norm2() > eps;
-            p.pull_lock = t+c.w_lock;
+        const auto& kit = config(i);
+        bool crowd_control = combat.airborne[i] > 0 || combat.stun[i] > 0 || combat.charm[i] > 0 || combat.knockback[i] > 0 || combat.fear[i] > 0;
+        if (combat.pulled[i] && p.channel <= t) {
+            p.pull_goal = combat.anchors[i];
+            p.pull = (p.pull_goal-p.pos).norm2() > eps;
+            p.pull_speed = combat.pull_speed[i];
+            if (combat.airborne[i] == 0 && combat.knockback[i] == 0) {
+                const auto& enemy = config(1-i);
+                p.pull_lock = t+enemy.w_lock;
+            }
+        }
+        if ((crowd_control || combat.pulled[i]) && p.channel <= t) {
+            p.cc = std::max(p.cc,combat.airborne[i]);
+            p.stun = std::max(p.stun,combat.stun[i]);
+            p.charm = std::max(p.charm,combat.charm[i]);
+            p.knockback = std::max(p.knockback,combat.knockback[i]);
+            p.fear = std::max(p.fear,combat.fear[i]);
             p.dash = false;
+            p.dash_skill = OrdinaryDash;
+            p.wall_hang = p.e_window = 0;
             if (p.aa_windup > 0) p.aa_ready = t;
             p.aa_windup = 0;
         }
-        if (airborne[i] > 0) {
-            p.cc = std::max(p.cc,airborne[i]);
+        if (combat.root[i] > t && p.channel <= t) {
+            p.root = std::max(p.root,combat.root[i]);
             p.dash = false;
-            if (p.aa_windup > 0) p.aa_ready = t;
-            p.aa_windup = 0;
+            p.dash_skill = OrdinaryDash;
         }
         // Cross-seat damage is simultaneous. Healing cannot revive a lethal hit.
-        p.hp -= damage[i];
+        p.damage_taken += std::min(std::max(0.,p.hp),combat.damage[i]);
+        p.hp -= combat.damage[i];
         if (p.hp > 0) {
-            double effective = std::min(c.hp-p.hp,heal[i]);
-            if (visual && effective > eps) visual->events.push_back({Effect::Heal,i,p.pos,{},0,0,effective});
-            p.hp = std::min(c.hp,p.hp+heal[i]+c.hp5*c.dt()/5);
+            double max_hp = hp_max(i,p,t);
+            double effective = std::min(max_hp-p.hp,combat.heal[i]);
+            if (effective > eps) emit({Effect::Heal,i,p.pos,{},0,0,effective});
+            p.hp = std::min(max_hp,p.hp+combat.heal[i]+kit.hp5*c.dt()/5);
+        }
+        conceal(i,t);
+        if (visible(i,p,t)) p.seen_pos = p.pos;
+        if (kit.champion == ChampionId::Ekko) {
+            recent_trail[i][clock.tick%(rewind_ticks+1)] = {p.pos,p.hp,p.damage_taken};
+            const auto echo = four_seconds_ago(i);
+            p.echo_pos = echo.pos;
+            p.echo_heal = std::max(0.,p.damage_taken-echo.damage);
         }
     }
     double distance = (b.pos-a.pos).norm();
@@ -447,51 +1449,61 @@ void Game::tick() {
     clock.done = clock.kill || ready(c.limit,t);
     if (clock.done) {
         double h0 = std::max(0.,a.hp), h1 = std::max(0.,b.hp);
+        double max0 = hp_max(0,a,t), max1 = hp_max(1,b,t);
+        if (max0 != max1) { h0 /= max0; h1 /= max1; }
         clock.score = h0 == h1 ? .5 : h0 > h1 ? 1. : 0.;
     }
     history[clock.tick%history.size()] = current;
 }
 
-void Game::observe(int i, bool mirror, float* out, bool* legal) const {
-    const auto& past = delayed();
+void Game::observe(int i, bool mirror, float* out, bool* legal, bool privileged) const {
+    const auto& past = privileged ? current : delayed();
     const auto& p = current.p[i];
     const auto& b = past.p[1-i];
-    double t = now(), old = history_now(), sign = mirror ? -1 : 1;
-    Vec delta = b.pos-p.pos, x = delta.norm2() > eps ? delta.unit() : p.face;
+    double t = now(), old = privileged ? t : history_now(), sign = mirror ? -1 : 1;
+    bool past_seen = visible(1-i,b,old);
+    bool live_seen = visible(1-i,current.p[1-i],t);
+    bool enemy_seen = privileged || (past_seen && live_seen);
+    Vec delta = (privileged ? b.pos : known_position(1-i,b,old))-p.pos;
+    Vec x = delta.norm2() > eps ? delta.unit() : p.face;
     auto put = [&](double z) { *out++ = float(z == 0 ? 0 : z); };
     auto vec = [&](Vec v, double scale) { put(x.dot(v)/scale); put(x.cross(v)*sign/scale); };
-    double r = c.aa_range + (ready(p.p_ready,t) ? c.p_range : 0)
-               + c.body*((p.r_end > t ? c.r_size : 1.) + (b.r_end > old ? c.r_size : 1.));
+    double r = range(i,p,b,t,old);
     put(delta.norm()/c.radius);
     put(p.face.cross(x)*sign);
     put(p.face.dot(x));
     vec(p.pos*-1,c.radius);
-    put((c.radius-c.body-p.pos.norm())/c.radius);
+    put((c.radius-config(i).body-p.pos.norm())/c.radius);
     put(rem(c.limit,t)/c.limit);
     put((t-old)/c.limit);
     put(r/c.radius);
-    auto fighter = [&](const Fighter& f, double time, bool own) {
-        put(f.hp/c.hp);
+    auto fighter = [&](int seat, const Fighter& f, double time, bool own) {
+        const auto& c = config(seat);
+        put(f.hp/hp_max(seat,f,time));
+        if (!own && !enemy_seen) {
+            for (std::size_t k = 1; k < player_names.size(); ++k) put(0);
+            return;
+        }
         vec(f.velocity,c.speed);
         vec(f.face,1.);
         put(f.cast/7.);
         double left = rem(f.cast_end,time);
         put(left);
-        put(f.cast ? std::clamp(1-left/(f.cast_end-f.cast_start),0.,1.) : 0.);
+        put(f.cast && f.cast_end>f.cast_start ? std::clamp(1-left/(f.cast_end-f.cast_start),0.,1.) : 0.);
         vec(f.cast ? f.cast_dir : Vec{},1.);
         put(rem(f.aa_ready,time));
         put(rem(f.aa_windup,time));
-        put(rem(f.q_ready,time)/c.q_cd);
+        put(rem(f.q_ready,time)/(new_kit(c) ? ability(seat,f,Q).cooldown : c.q_cd));
         put(f.q_stage/2.);
         put(rem(f.q_window,time)/c.q_window);
         put(rem(f.q_next,time));
-        put(rem(f.w_ready,time)/c.w_cd);
-        put(rem(f.e_ready,time)/c.e_cd);
+        put(rem(f.w_ready,time)/(new_kit(c) ? ability(seat,f,W).cooldown : c.w_cd));
+        put(rem(f.e_ready,time)/(new_kit(c) ? ability(seat,f,E).cooldown : c.e_cd));
         put(rem(f.r_ready,time)/c.r_cd);
         put(rem(f.flash_ready,time)/c.f_cd);
         put(rem(f.p_ready,time)/c.p_cd);
         put(rem(f.r_end,time)/c.r_duration);
-        put(ms_bonus(f,time));
+        put(ms_bonus(seat,f,time));
         put(rem(f.cc,time));
         put(rem(f.slow,time));
         put(f.pull || !ready(f.pull_lock,time));
@@ -500,15 +1512,20 @@ void Game::observe(int i, bool mirror, float* out, bool* legal) const {
         vec(own && f.dash ? f.dash_goal-f.pos : Vec{},c.radius);
         vec(f.pull ? f.pull_goal-f.pos : Vec{},c.radius);
         put(own ? f.motion/9. : 0.);
-        put(ms(f,time)/c.speed);
+        put(ms(seat,f,time)/c.speed);
     };
-    fighter(p,t,true);
-    fighter(b,old,false);
+    fighter(i,p,t,true);
+    fighter(1-i,b,old,false);
     auto objects = [&](const Frame& fr, int j, double time) {
+        if (i != j && !enemy_seen) {
+            for (std::size_t k = 0; k <= object_names.size(); ++k) put(0);
+            return;
+        }
+        const auto& c = config(j);
         const auto& m = fr.missile[j];
         const auto& w = fr.tether[j];
         bool missile_active = m.left > 0;
-        bool tether_active = w.end > time;
+        bool tether_active = w.end > time && enemy_seen;
         put(missile_active);
         vec(missile_active ? m.pos-p.pos : Vec{},c.radius);
         vec(missile_active ? m.dir : Vec{},1.);
@@ -516,7 +1533,7 @@ void Game::observe(int i, bool mirror, float* out, bool* legal) const {
         put(tether_active);
         vec(tether_active ? w.anchor-p.pos : Vec{},c.radius);
         vec(tether_active ? w.dir : Vec{},1.);
-        put(rem(w.end,time)/c.w_tether);
+        put(enemy_seen ? rem(w.end,time)/c.w_tether : 0);
     };
     objects(current,i,t);
     objects(past,1-i,old);
@@ -528,8 +1545,115 @@ void Game::observe(int i, bool mirror, float* out, bool* legal) const {
     vec(p.motion == MOVE ? p.move : Vec{},1.);
     vec(p.motion == STOP ? p.goal-p.pos : Vec{},c.radius);
     put(p.aa_empowered && p.aa_windup > 0);
-    mask(i,b,legal);
-    legal[ATTACK] = !clock.done && !locked(p,t) && p.cast == NOOP && !p.dash
-                    && p.aa_windup == 0 && ready(p.aa_ready,t) && delta.norm2() <= r*r;
+    auto extended = [&](const Frame& fr,int j,double time) {
+        const auto& f = fr.p[j];
+        const auto& kit = config(j);
+        double max_hp = hp_max(j,f,time);
+        for (int k = 0; k < 6; ++k) put(int(kit.champion) == k);
+        if (i != j && !enemy_seen) {
+            for (std::size_t k = 6; k < extra_player_names.size()+projectile_slots*projectile_fields.size()+zone_slots*zone_fields.size(); ++k)
+                put(0);
+            return;
+        }
+        put(kit.resource_max ? f.resource/kit.resource_max : 0);
+        put(kit.resource_type == Resource::Mana);
+        put(kit.resource_type == Resource::Fury);
+        put(fury_ready(kit,f));
+        put(f.shield_phys/max_hp); put(f.shield_magic/max_hp); put(f.shield_all/max_hp);
+        put(f.form);
+        for (double cd : f.alt_ready) put(rem(cd,time));
+        double max_stacks = kit.champion == ChampionId::Ahri ? 9. : kit.champion == ChampionId::Irelia ? 4.
+            : kit.champion == ChampionId::Talon || kit.champion == ChampionId::Ekko ? 3. : 5.;
+        put(f.stacks/max_stacks);
+        double q_buff = kit.champion == ChampionId::Camille && f.q_stage ? rem(f.q_window,time) : 0.;
+        put(std::max({rem(f.buff_end,time),rem(f.boost_end,time),q_buff}));
+        put(q_buff > 0 && ready(f.q_next,time));
+        put(rem(f.wall_hang,time)); put(rem(f.untargetable,time));
+        put(rem(std::max(f.cage_end,f.caged_end),time));
+        put(f.r_charges/3.); put(rem(f.charm,time)); put(f.w_charges/3.);
+        bool gate = f.gate_end > time;
+        put(gate);
+        vec(gate ? f.gate_pos-p.pos : Vec{},c.radius);
+        vec(gate ? f.gate_dir : Vec{},1.);
+        put(rem(f.stun,time)); put(rem(f.knockback,time)); put(rem(f.e_window,time));
+
+        auto projectile = [&](const Projectile& shot) {
+            if (!enemy_seen && i == j && shot.tracking && !shot.returning) {
+                for (std::size_t k = 0; k < projectile_fields.size(); ++k) put(0);
+                return;
+            }
+            bool active = shot.kind != MissileKind::None;
+            put(int(shot.kind)/double(int(MissileKind::RangedAA)));
+            vec(active ? shot.pos-p.pos : Vec{},c.radius);
+            vec(active ? shot.dir : Vec{},1.);
+            put(shot.left/c.radius); put(shot.radius/c.radius);
+            put(shot.returning); put(shot.accelerated);
+        };
+        for (int slot = 0; slot < projectile_slots; ++slot) {
+            const auto& missile = fr.missile[j];
+            if (slot == 0 && missile.left > 0) {
+                projectile({MissileKind::AatroxW,missile.pos,missile.dir,{}, {},missile.left,kit.w_speed,kit.w_width});
+            } else projectile(fr.projectiles[j][slot]);
+        }
+        for (const auto& z : zones(fr,j,time)) {
+            if (!enemy_seen && i == j && z.kind == ZoneKind::AatroxTether) {
+                for (std::size_t k = 0; k < zone_fields.size(); ++k) put(0);
+                continue;
+            }
+            bool active = z.kind != ZoneKind::None;
+            put(int(z.kind)/double(int(ZoneKind::RenektonStorm)));
+            vec(active ? z.pos-p.pos : Vec{},c.radius);
+            vec(active && z.dir.norm2() > eps ? z.dir : Vec{},1.);
+            put(z.left); put(z.radius/c.radius); put(z.inner/c.radius); put(z.angle/tau);
+            vec(active ? z.to-p.pos : Vec{},c.radius);
+        }
+    };
+    extended(current,i,t);
+    extended(past,1-i,old);
+    auto observe_new = [&](const Frame& fr, int seat, double time, bool seen) {
+        const auto& f = fr.p[seat];
+        const auto& kit = config(seat);
+        for (std::size_t k = 6; k < champion_names.size(); ++k) put(std::size_t(kit.champion) == k);
+        put(kit.resource_type == Resource::Energy);
+        put(i == seat ? visible(seat,f,time) : seen);
+        const auto& live = current.p[seat];
+        put(!visible(seat,live,t) ? rem(live.stealth,t) : !visible(seat,f,time) ? rem(f.stealth,time) : 0);
+        if (seen) {
+            put(f.hwei_book);
+            put(f.mark_end > time ? int(f.mark_kind) : 0);
+            put(rem(f.mark_end,time));
+            put(f.mark_end > time ? f.mark_damage/hp_max(1-seat,fr.p[1-seat],time) : 0);
+            put(rem(f.fear,time)); put(rem(f.root,time)); put(rem(f.channel,time));
+            vec(kit.champion == ChampionId::Ekko ? f.echo_pos-p.pos : Vec{},c.radius);
+            put(kit.champion == ChampionId::Ekko ? f.echo_heal/kit.hp : 0);
+        } else {
+            for (int k = 0; k < 10; ++k) put(0);
+        }
+        std::array<std::pair<double,int>,world_slots> nearest;
+        int count = 0;
+        if (seen) for (int k = 0; k < world_slots; ++k) {
+            const auto& o = fr.objects[seat][k];
+            bool locates_enemy = o.kind == ObjectKind::HweiR || o.kind == ObjectKind::HweiSignature
+                || o.kind == ObjectKind::AkaliRing || o.kind == ObjectKind::IreliaWall
+                || (o.kind == ObjectKind::TalonBlades && o.stage >= 2);
+            if (o.kind != ObjectKind::None && o.end > time && (enemy_seen || !locates_enemy))
+                nearest[count++] = {(o.pos-p.pos).norm2(),k};
+        }
+        std::sort(nearest.begin(),nearest.begin()+count);
+        for (int k = 0; k < observed_objects; ++k) {
+            if (k >= count) {
+                for (std::size_t j = 0; j < world_object_fields.size(); ++j) put(0);
+                continue;
+            }
+            const auto& o = fr.objects[seat][nearest[k].second];
+            put(int(o.kind)/double(int(ObjectKind::EkkoEcho)));
+            vec(o.pos-p.pos,c.radius); vec(o.dir,1.);
+            vec(o.to.norm2()>eps ? o.to-p.pos : Vec{},c.radius);
+            put(o.radius/c.radius); put(rem(o.end,time)); put(rem(o.at,time)); put(o.stage);
+        }
+    };
+    observe_new(current,i,t,true);
+    observe_new(past,1-i,old,enemy_seen);
+    mask(i,b,legal,old);
 }
 }

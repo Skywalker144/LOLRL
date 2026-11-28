@@ -1,11 +1,12 @@
 """Paired fixed-seed evaluation, tactical aggregates and physics-frame replays."""
 import math
+import time
 from contextlib import nullcontext
 
 import numpy as np
 import torch
 
-from .arena import Batch, Duel, METRICS
+from .arena import Batch, Duel, FIELDS, METRICS, POLICY_PREFIX_SIZES, spec_champions
 from .bots import BOTS, actions
 from .policy import Factorized, Policy, logs, reset_hidden
 from .trainer import CHECKPOINT_VERSION
@@ -79,25 +80,54 @@ def amp(device, enabled):
 
 
 def load_model(data, device):
-    if data.get("version") != CHECKPOINT_VERSION or data.get("kind") not in ("mirror-policy", "mirror-training"):
+    if data.get("version") not in {1, 2, CHECKPOINT_VERSION} or data.get("kind") not in ("mirror-policy", "mirror-training"):
         raise ValueError("Unsupported model file")
     cfg = data["config"]
-    model = Policy(cfg["width"], cfg["layers"], cfg["auxiliary_weight"] > 0, cfg["aim_bias"]).to(device)
-    model.load_state_dict(data["ema"])
+    weights = data["ema"]
+    obs_size = weights["encoder.0.weight"].shape[1]
+    if obs_size not in POLICY_PREFIX_SIZES or data.get("obs_size", obs_size) != obs_size:
+        raise ValueError("Unsupported policy observation layout")
+    model = Policy(cfg["width"], cfg["layers"], cfg["auxiliary_weight"] > 0,
+                   cfg["aim_bias"], obs_size=obs_size).to(device)
+    model.load_state_dict(weights)
     return model.eval().requires_grad_(False)
+
+
+def paired_openings(spec, pairs, rng, threads):
+    names = spec_champions(spec)
+    if len(names) <= 6 or 2*pairs < len(names):
+        return rng.integers(0, 2**32, size=pairs, dtype=np.uint64)
+    # Choose a fixed sample with broad hero coverage without evaluating every matchup.
+    candidates = rng.integers(0, 2**32, size=max(24*len(names), pairs), dtype=np.uint64)
+    probe = Batch(spec, len(candidates), threads=threads, mirror=False)
+    probe.seeds(candidates.tolist())
+    obs, _ = probe.observe()
+    fields = [FIELDS[f"own_champion_{name}"] for name in names]
+    rosters = (obs[..., fields] > .5).any(axis=1)
+    unseen = np.ones(len(fields), dtype=bool)
+    selected = []
+    for _ in range(pairs):
+        gain = (rosters & unseen).sum(axis=1)
+        gain[selected] = -1
+        pick = int(gain.argmax())
+        selected.append(pick)
+        unseen &= ~rosters[pick]
+    return candidates[selected]
 
 
 @torch.inference_mode()
 def evaluate(model, history, ratings, spec, *, pairs, seed, device, threads=4, temperature=.7, bf16=True):
     """Run all opponents together; each initial seed plays both seat assignments."""
+    start = time.perf_counter()
     rng = np.random.default_rng(seed)
-    seeds = rng.integers(0, 2**32, size=pairs, dtype=np.uint64).repeat(2)
+    seeds = paired_openings(spec, pairs, rng, threads).repeat(2)
     opponents = [*BOTS, *history]
     size = len(seeds) * len(opponents)
     pair_seats = np.tile([0, 1], size//2)
     group_seeds = np.tile(seeds, len(opponents))
     batch = Batch(spec, size, threads=threads, mirror=False)
     batch.seeds(group_seeds.tolist())
+    arena = (spec if isinstance(spec, dict) else spec[0])["arena"]
     dev = torch.device(device)
     factor = Factorized(dev)
     gen = torch.Generator(device=dev).manual_seed(seed)
@@ -122,7 +152,7 @@ def evaluate(model, history, ratings, spec, *, pairs, seed, device, threads=4, t
                 idx = slice(i*len(seeds), (i+1)*len(seeds))
                 if name in BOTS:
                     bot = actions(name, o[seat_rows[idx], 1-pair_seats[idx]],
-                                  m[seat_rows[idx], 1-pair_seats[idx]], seeds, turn, spec["arena"]["radius"])
+                                  m[seat_rows[idx], 1-pair_seats[idx]], seeds, turn, arena["radius"])
                 else:
                     q, _, _, history_state[name] = history[name](obs[rows[idx], 1-side[idx]][None], history_state[name])
                     bot = factor.sample(q[0], legal[rows[idx], 1-side[idx]], gen, temperature).cpu().numpy()
@@ -152,7 +182,7 @@ def evaluate(model, history, ratings, spec, *, pairs, seed, device, threads=4, t
         else:
             historical[name] = values.tolist()
     return dict(bots=panel, elo=elo(historical, ratings), historical=historical, seed=seed, pairs=pairs,
-                temperature=temperature)
+                temperature=temperature, panel_seconds=time.perf_counter()-start)
 
 
 class Pilot:
@@ -179,11 +209,16 @@ class Pilot:
 
 
 def replay(model, spec, *, seed, device, opponent=None, temperature=.7, bf16=True):
-    game = Duel(spec, seed)
+    roster = (spec,) if isinstance(spec, dict) else spec
+    if len(roster) > 2:
+        rng = np.random.default_rng(seed)
+        picks = rng.integers(len(roster), size=2)
+        roster = [roster[i] for i in picks]
+    game = Duel(roster[0] if len(roster) == 1 else roster, seed)
     first = Pilot(model, device, seed, temperature, bf16)
     second = None if opponent else Pilot(model, device, seed+1, temperature, bf16)
     frames = [game.snapshot()]
-    a = spec["arena"]
+    a = roster[0]["arena"]
     turn = 0
     while not frames[-1]["done"]:
         o, m = game.observe(0)
@@ -204,5 +239,6 @@ def replay(model, spec, *, seed, device, opponent=None, temperature=.7, bf16=Tru
             if frame["done"]:
                 break
         turn += 1
-    return dict(version=1, mode="evaluation" if opponent else "selfplay", patch=spec["patch"],
-                seed=seed, hz=a["hz"], participants=["EMA", opponent or "EMA"], frames=frames)
+    champions = [player.get("champion", "aatrox") for player in frames[0]["players"]]
+    return dict(version=1, mode="evaluation" if opponent else "selfplay", patch=roster[0].get("patch"),
+                seed=seed, hz=a["hz"], participants=["EMA", opponent or "EMA"], champions=champions, frames=frames)

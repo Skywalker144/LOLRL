@@ -7,7 +7,7 @@ import torch
 from torch.nn import functional as F
 
 from .arena import Cmd
-from .policy import divergence, logs
+from .policy import divergence, logs, uniform_divergence
 
 
 @dataclass
@@ -27,32 +27,48 @@ class Recipe:
     alpha_dir: float = 0.028
     alpha_dist: float = 0.014
     alpha_tail: float = 0.002
+    magnet_mode: str = "emagnet_fwd"
+    magnet_ema: float = 0.9997
+    magnet_weight: float = 0.08
+    entropy_floor: float = 0.002
     adv_lambda: float = 0.96
     value_lambda: float = 0.99
     delta: float = 0.01
     epsilon_max: float = 2.
     ppo_clip: float = 0.2
-    algo: str = "ripo"
+    algo: str = "ripo_factored"
     value_weight: float = 0.5
+    privileged_critic: bool = True
+    critic_width: int = 256
+    critic_lr_scale: float = 1.0
     auxiliary_weight: float = 0.1
     grad_clip: float = 1.
     filter_quantile: float = 0.
     ema: float = 0.999
     ema_warmup: bool = True
-    historical: float = 0.2
+    historical: float = 0.25
     snapshot_every: int = 50
     pool_size: int = 6
+    pfsp: bool = True
+    pfsp_power: float = 2.0
+    archive_every: int = 150
+    archive_size: int = 12
     aim_bias: float = 1.1
     bf16: bool = True
     compile: bool = False
 
     def validate(self):
         if min(self.envs, self.threads, self.width, self.chunk, self.chunks, self.minibatch, self.anneal,
-               self.snapshot_every, self.pool_size) < 1 or self.layers not in (1, 2):
+               self.snapshot_every, self.pool_size, self.critic_width, self.archive_every) < 1 \
+                or self.layers not in (1, 2) or self.archive_size < 0:
             raise ValueError("Invalid training dimensions")
         if not (0 <= self.adv_lambda <= 1 and 0 <= self.value_lambda <= 1
                 and 0 <= self.filter_quantile < 1 and 0 <= self.ema < 1
-                and 0 <= self.historical <= 1 and self.algo in ("ripo", "ppo")
+                and 0 <= self.historical <= 1 and self.algo in ("ripo", "ppo", "ripo_factored")
+                and self.magnet_mode in ("uniform", "emagnet_fwd", "emagnet_rev")
+                and 0 <= self.magnet_ema < 1 and 0 <= self.magnet_weight < math.inf
+                and 0 <= self.entropy_floor < math.inf and 0 < self.critic_lr_scale < math.inf
+                and 0 <= self.pfsp_power < math.inf
                 and self.lr > 0 and 0 < self.lr_floor <= 1 and self.grad_clip > 0
                 and self.delta > 0 and self.epsilon_max > 0 and 0 < self.ppo_clip < 1):
             raise ValueError("Invalid training coefficients")
@@ -61,8 +77,12 @@ class Recipe:
     def schedule(self, i):
         progress = min(i / (self.anneal - 1), 1.) if self.anneal > 1 else 1.
         weight = .5 * (1 + math.cos(math.pi * progress))
-        alphas = tuple(self.alpha_tail + (x - self.alpha_tail) * weight
-                       for x in (self.alpha, self.alpha_dir, self.alpha_dist))
+        if self.magnet_mode == "uniform":
+            alphas = tuple(self.alpha_tail + (x - self.alpha_tail) * weight
+                           for x in (self.alpha, self.alpha_dir, self.alpha_dist))
+        else:
+            alphas = (self.magnet_weight, self.magnet_weight * self.alpha_dir / Recipe.alpha,
+                      self.magnet_weight * self.alpha_dist / Recipe.alpha)
         return self.lr * (self.lr_floor + (1 - self.lr_floor) * weight), alphas
 
 
@@ -107,36 +127,56 @@ def segments(chunk_ids, done, chunk_len):
             grid < length, np.asarray(initial))
 
 
-def objective(new_logits, value, aux, old_logits, action, legal, advantage, target,
-              aux_target, aux_valid, active, selected, policy, cfg, alphas):
-    def mean(x, mask):
-        return (x * mask).sum() / mask.sum().clamp_min(1)
+def masked_mean(values, mask):
+    return (values * mask).sum() / mask.sum().clamp_min(1)
 
-    dist, old = logs(new_logits, legal), logs(old_logits, legal)
+
+def clipped_surrogate(dist, old, action, advantage, policy, cfg):
+    if cfg.algo == "ripo_factored":
+        log_new, active = policy.logp_heads(dist, action)
+        log_old, _ = policy.logp_heads(old, action)
+        ratio = (log_new - log_old).clamp(-20., 20.).exp()
+        epsilon = (2 * cfg.delta * (-log_old).clamp_max(40.).exp()).sqrt().clamp_max(cfg.epsilon_max)
+        clipped = ratio.clamp(1 - epsilon, 1 + epsilon)
+        surplus = torch.minimum(advantage[..., None] * ratio, advantage[..., None] * clipped)
+        per_action = (surplus * active).sum(-1)
+        return per_action, (((ratio - 1).abs() > epsilon) & active).any(-1).float()
+
     log_new, log_old = policy.logp(dist, action), policy.logp(old, action)
     ratio = (log_new - log_old).clamp(-20., 20.).exp()
     epsilon = (cfg.delta * (-log_old).clamp_max(40.).exp()).sqrt().clamp_max(cfg.epsilon_max)
     if cfg.algo == "ppo":
         epsilon = torch.full_like(epsilon, cfg.ppo_clip)
     clipped = ratio.clamp(1 - epsilon, 1 + epsilon)
-    policy_loss = -mean(torch.minimum(advantage * ratio, advantage * clipped), selected)
-    bce = mean(F.binary_cross_entropy_with_logits(value, target, reduction="none"), active)
+    return torch.minimum(advantage * ratio, advantage * clipped), ((ratio - 1).abs() > epsilon).float()
+
+
+def objective(new_logits, value, aux, old_logits, action, legal, advantage, target,
+              aux_target, aux_valid, active, selected, policy, cfg, alphas, mag_logits=None):
+    dist, old = logs(new_logits, legal), logs(old_logits, legal)
+    surplus, clipped_mask = clipped_surrogate(dist, old, action, advantage, policy, cfg)
+    policy_loss = -masked_mean(surplus, selected)
+    bce = masked_mean(F.binary_cross_entropy_with_logits(value, target, reduction="none"), active)
     aux_loss = value.new_zeros(())
     if aux is not None:
-        short = mean((aux[..., 0] - aux_target[..., 0]).square(), active)
-        final = mean((aux[..., 1] - aux_target[..., 1]).square(), active & aux_valid)
+        short = masked_mean((aux[..., 0] - aux_target[..., 0]).square(), active)
+        final = masked_mean((aux[..., 1] - aux_target[..., 1]).square(), active & aux_valid)
         aux_loss = (short + final) / 2
-    kl, magnets, entropies = divergence(dist, old, legal)
-    kl = mean(kl, active)
-    magnets = tuple(mean(m, active) for m in magnets)
-    entropy = tuple(mean(e, active) for e in entropies)
+    magnet = None if mag_logits is None else logs(mag_logits, legal)
+    kl, magnets, entropies = divergence(dist, old, legal, magnet, cfg.magnet_mode)
+    kl = masked_mean(kl, active)
+    magnets = tuple(masked_mean(m, active) for m in magnets)
+    entropy = tuple(masked_mean(e, active) for e in entropies)
     loss = policy_loss + cfg.value_weight * bce + cfg.auxiliary_weight * aux_loss + cfg.beta * kl \
         + sum(a * k for a, k in zip(alphas, magnets))
-    clipped_mask = ((ratio - 1).abs() > epsilon).float()
+    ema_kl = value.new_zeros(())
+    if cfg.magnet_mode != "uniform":
+        ema_kl = sum(magnets)
+        loss = loss + cfg.entropy_floor * masked_mean(sum(uniform_divergence(dist[0], legal, entropies)), active)
     movement = action[..., 0] <= Cmd.MOVE
     metrics = dict(loss=loss, policy_loss=policy_loss, value_bce=bce, aux_loss=aux_loss, anchor_kl=kl,
-                   clip_move=mean(clipped_mask, active & movement),
-                   clip_skill=mean(clipped_mask, active & ~movement),
+                   clip_move=masked_mean(clipped_mask, active & movement),
+                   clip_skill=masked_mean(clipped_mask, active & ~movement), magnet_ema_kl=ema_kl,
                    filter_retained=selected.sum()/active.sum().clamp_min(1))
     for name, k, ent in zip(("cmd", "dir", "dist"), magnets, entropy):
         metrics[f"magnet_{name}"] = k

@@ -1,15 +1,22 @@
 import itertools
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
 
 import numpy as np
 import pytest
 import torch
 
-from ataraxos.arena import OBS_SIZE, load_spec
-from ataraxos.artifacts import save
+from ataraxos.arena import Batch, CHAMPIONS, FIELDS, OBS_SIZE, ROOT, load_champion, load_spec
+from ataraxos.artifacts import rows, save
 from ataraxos.bots import BOTS, actions
-from ataraxos.evaluation import evaluate, replay, wilson
-from ataraxos.learning import Recipe, lambda_returns, segments
-from ataraxos.policy import DISTANCE, DIRECTION, Factorized, LOGITS, Policy, divergence, logs, reset_hidden
+from ataraxos.evaluation import evaluate, load_model, paired_openings, replay, wilson
+from ataraxos.learning import Recipe, clipped_surrogate, lambda_returns, segments
+from ataraxos.policy import (DISTANCE, DIRECTION, Factorized, LOGITS, Policy, PrivilegedCritic,
+                             divergence, logs, reset_hidden)
 from ataraxos.trainer import Trainer
 
 torch.set_num_threads(1)
@@ -33,9 +40,46 @@ def test_factorized_probabilities_and_exact_double_kl():
     assert anchor.item() == pytest.approx((pa.exp() * (pa-pb)).sum().item(), abs=1e-6)
     assert sum(magnets).item() == pytest.approx((pa.exp() * (pa-pu)).sum().item(), abs=1e-6)
     assert sum(ent).item() == pytest.approx(-(pa.exp() * pa).sum().item(), abs=1e-6)
+    _, forward, _ = divergence(a, b, legal, b, "emagnet_fwd")
+    _, reverse, _ = divergence(a, b, legal, b, "emagnet_rev")
+    assert sum(forward).item() == pytest.approx((pb.exp() * (pb - pa)).sum().item(), abs=1e-6)
+    assert sum(reverse).item() == pytest.approx((pa.exp() * (pa - pb)).sum().item(), abs=1e-6)
     restricted = torch.zeros((100,8),dtype=torch.bool)
     restricted[:,0] = True
     assert not factor.sample(torch.randn(100, LOGITS), restricted).any()
+
+
+def test_factored_ripo_gradient_at_reference_and_independent_clipping():
+    torch.manual_seed(17)
+    factor = Factorized("cpu")
+    legal = torch.ones((4, 8), dtype=torch.bool)
+    actions = torch.tensor([[2, 0, 0], [3, 1, 0], [5, 2, 1], [7, 15, 1]])
+    advantage = torch.tensor([.5, -.2, -.8, 1.7])
+    proposal = torch.randn(4, LOGITS, requires_grad=True)
+    current = logs(proposal, legal)
+    old = logs(proposal.detach(), legal)
+    joint, _ = clipped_surrogate(current, old, actions, advantage, factor, Recipe(algo="ripo"))
+    factored, _ = clipped_surrogate(current, old, actions, advantage, factor, Recipe())
+    torch.testing.assert_close(torch.autograd.grad(joint.sum(), proposal, retain_graph=True)[0],
+                               torch.autograd.grad(factored.sum(), proposal)[0])
+
+    proposal = torch.zeros_like(proposal)
+    # Choose the first direction and distance for an E cast. Raise each
+    # selected logit enough that its ratio crosses its own clipping radius.
+    proposal[:, [5, 8 + 16 * DIRECTION.index(5), 8 + 16 * len(DIRECTION) + 2 * DISTANCE.index(5)]] = 9.
+    actions[:] = torch.tensor([5, 0, 0])
+    cfg = Recipe(delta=.01)
+    factored, clipped = clipped_surrogate(logs(proposal, legal), logs(torch.zeros_like(proposal), legal), actions,
+                                          torch.ones(4), factor, cfg)
+    expected = sum(1. + (2 * cfg.delta * choices) ** .5 for choices in (8, 16, 2))
+    torch.testing.assert_close(factored, torch.full((4,), expected))
+    assert clipped.bool().all()
+    actions[:] = torch.tensor([2, 0, 0])
+    current = logs(proposal, legal)
+    old = logs(torch.zeros_like(proposal), legal)
+    factored, _ = clipped_surrogate(current, old, actions, torch.ones(4), factor, cfg)
+    joint, _ = clipped_surrogate(current, old, actions, torch.ones(4), factor, Recipe(algo="ripo"))
+    torch.testing.assert_close(factored, joint)
 
 
 def test_undiscounted_returns_respect_draw_termination_and_bootstrap():
@@ -75,15 +119,59 @@ def test_gru_chunk_shuffle_and_per_seat_reset():
     torch.testing.assert_close(packed, independent)
 
 
-def test_training_checkpoint_serializes_exactly_and_log_metrics_finite(tmp_path):
+def test_privileged_critic_learns_from_immediate_input_and_rehydrates():
+    torch.manual_seed(23)
+    critic = PrivilegedCritic(width=12)
+    obs = torch.zeros(4, 5, OBS_SIZE)
+    immediate = torch.randn_like(obs)
+    target = (immediate[..., 0] > 0).float()
+    h = critic.initial(5, "cpu")
+    optimizer = torch.optim.Adam(critic.parameters(), lr=.02)
+    losses = []
+    for _ in range(35):
+        pred, hidden = critic(obs, immediate, h)
+        assert pred.shape == (4, 5) and hidden.shape == (1, 5, 12)
+        loss = torch.nn.functional.binary_cross_entropy_with_logits(pred, target)
+        losses.append(loss.item())
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        optimizer.step()
+    assert losses[-1] < losses[0] * .2
+    lengths = torch.tensor([1, 4, 3, 2, 4])
+    expected = torch.cat([critic(obs[:n, i:i+1], immediate[:n, i:i+1], h[:, i:i+1])[1]
+                          for i, n in enumerate(lengths)], dim=1)
+    torch.testing.assert_close(critic.rehydrate(obs, immediate, lengths), expected)
+
+
+@pytest.mark.parametrize("version,width", [(1, 117), (2, 395)])
+def test_legacy_policy_loader_uses_unchanged_observation_prefix(version, width):
+    legacy = Policy(width=12, obs_size=width)
+    payload = {"version": version, "kind": "mirror-policy", "ema": legacy.state_dict(),
+               "config": {"width": 12, "layers": 1, "auxiliary_weight": .1, "aim_bias": 1.1}}
+    model = load_model(payload, "cpu")
+    obs = torch.randn(2, 3, max(OBS_SIZE, width + 8))
+    hidden = legacy.initial(3, "cpu")
+    for restored, original in zip(model(obs, hidden), legacy(obs[..., :width], hidden)):
+        torch.testing.assert_close(restored, original, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("legacy_spec", [False, True])
+def test_training_checkpoint_serializes_exactly_and_log_metrics_finite(tmp_path, legacy_spec):
     cfg = Recipe(envs=4, width=16, layers=1, chunk=4, chunks=2, minibatch=4, threads=1,
-                 historical=.8, snapshot_every=1, pool_size=1)
+                 historical=.8, snapshot_every=1, pool_size=1, critic_width=16, archive_every=1, archive_size=2)
     spec = load_spec(limit=.4)
-    trainer = Trainer(cfg, spec, "cpu", 5)
+    saved_spec = {k:v for k,v in spec.items() if not legacy_spec or k != "champion"}
+    trainer = Trainer(cfg, saved_spec, "cpu", 5)
     metrics, tactics = trainer.train_step()
     assert all(np.isfinite(x) for x in metrics.values())
     assert len(tactics) > 0
     assert trainer.grad_steps == 4
+    # Updated EMA parameters must see the episode prefix in their own GRU space.
+    for i, age in enumerate(trainer.age):
+        if age:
+            prefix = trainer.prefix[i:i+1, :age].transpose(0, 1)
+            aligned = trainer.magnet.rehydrate(prefix, torch.tensor([age]))
+            torch.testing.assert_close(trainer.h_mag[:, i:i+1], aligned)
     path = tmp_path/"training.pt"
     save(path,trainer.state())
     restored = Trainer(cfg,spec,"cpu",5)
@@ -95,12 +183,178 @@ def test_training_checkpoint_serializes_exactly_and_log_metrics_finite(tmp_path)
     np.testing.assert_array_equal(a,b)
     for key in x.keys() - {"sample_s","train_s","sample_seconds","train_seconds"}:
         assert x[key] == y[key]
-    for a,b in zip(trainer.net.parameters(),restored.net.parameters()):
-        torch.testing.assert_close(a,b,rtol=0,atol=0)
+    for name in ("net", "ema", "magnet", "critic"):
+        for a, b in zip(getattr(trainer, name).parameters(), getattr(restored, name).parameters()):
+            torch.testing.assert_close(a, b, rtol=0, atol=0)
+    assert trainer.pfsp_outcomes == restored.pfsp_outcomes
+    assert trainer.eligible_opponents() == restored.eligible_opponents()
+    np.testing.assert_array_equal(trainer.assignment, restored.assignment)
+
+
+@pytest.mark.parametrize("privileged_critic", [False, True])
+def test_checkpoint_packs_live_prefixes_and_reads_legacy_dense(tmp_path, privileged_critic):
+    cfg = Recipe(envs=4, width=12, critic_width=10, threads=1, privileged_critic=privileged_critic)
+    spec = load_spec(limit=4.)
+    trainer = Trainer(cfg, spec, "cpu", 19)
+    trainer.age[:] = [0, 0, 0, 0, 1, 3, 7, trainer.prefix.shape[1]]
+    buffers = {"prefix": trainer.prefix}
+    if privileged_critic:
+        buffers["prefix_priv"] = trainer.prefix_priv
+    for buffer in buffers.values():
+        buffer.fill_(2.)
+        for seat, age in zip(buffer, trainer.age):
+            seat[:age].zero_()
+            seat[:age, :32].uniform_(-1., 1.)
+
+    packed = trainer.state()
+    compressed = trainer.state(compress_prefixes=True)
+    dense = dict(packed)
+    stop = int(trainer.age.max())
+    for name, buffer in buffers.items():
+        assert name not in packed
+        rows = dense.pop(f"{name}_packed")
+        assert rows.shape == (int(trainer.age.sum()), OBS_SIZE)
+        expected = torch.cat([seat[:age] for seat, age in zip(buffer, trainer.age)])
+        torch.testing.assert_close(rows, expected.bfloat16(), atol=0, rtol=0)
+        assert compressed[f"{name}_packed"].dtype == torch.uint8
+        dense[name] = buffer[:, :stop].clone()
+    assert ("prefix_priv_packed" in packed) == privileged_critic
+    assert not any(name.startswith("prefix") for name in trainer.policy_payload())
+
+    for name, state in (("packed", packed), ("compressed", compressed), ("dense", dense)):
+        path = tmp_path / f"{name}.pt"
+        save(path, state)
+        restored = Trainer(cfg, spec, "cpu", 19)
+        restored.restore(torch.load(path, weights_only=True, mmap=True))
+        np.testing.assert_array_equal(restored.age, trainer.age)
+        for key, buffer in buffers.items():
+            actual = getattr(restored, key)
+            for seat, age in enumerate(trainer.age):
+                expected = buffer[seat, :age]
+                if name != "dense":
+                    expected = expected.bfloat16().float()
+                    assert torch.count_nonzero(actual[seat, age:]) == 0
+                torch.testing.assert_close(actual[seat, :age], expected, atol=0, rtol=0)
+    assert ((tmp_path / "compressed.pt").stat().st_size < (tmp_path / "packed.pt").stat().st_size <
+            (tmp_path / "dense.pt").stat().st_size)
+
+
+def test_pfsp_preserves_milestones_and_prioritizes_losing_matches():
+    cfg = Recipe(envs=2, width=8, threads=1, historical=0., pool_size=1, snapshot_every=1,
+                 archive_every=2, archive_size=2, privileged_critic=False)
+    trainer = Trainer(cfg, load_spec(limit=.4), "cpu", 123)
+    trainer.assignment[:, 0] = 0
+    for update in range(1, 6):
+        trainer.update = update
+        trainer.snapshot()
+    assert trainer.eligible_opponents() == [2, 4, 5]
+    assert set(trainer.pool) == {0, 2, 4, 5}
+    assert not trainer.active_models
+    assert all(tensor.device.type == "cpu" for weights in trainer.pool.values() for tensor in weights.values())
+    trainer.assignment[:] = [(2, -1), (-1, 5)]
+    for _ in range(70):
+        trainer.record_results(np.array([True, True]), np.array([1., 1.]))
+    assert len(trainer.pfsp_outcomes[2]) == 64
+    assert trainer.win_rate(2) < .5 < trainer.win_rate(5)
+    probabilities = trainer.pfsp_weights([2, 4, 5])
+    assert probabilities[0] > probabilities[1] > probabilities[2] > 0
+    np.testing.assert_allclose(probabilities.sum(), 1.)
+    trainer.prune_pool()
+    assert set(trainer.pool) == {2, 4, 5}
+
+
+def test_cross_champion_training_step():
+    cfg = Recipe(envs=3, width=12, critic_width=10, threads=1, chunk=4, chunks=2, minibatch=4)
+    specs = [load_champion(name, limit=.35) for name in ("ahri", "jayce")]
+    trainer = Trainer(cfg, specs, "cpu", 123)
+    metrics, combat = trainer.train_step()
+    assert metrics["priv_value_bce"] > 0 and metrics["magnet_ema_kl"] >= -1e-6
+    assert all(np.isfinite(values) for values in metrics.values()) and len(combat) > 0
+    payload = trainer.policy_payload()
+    assert payload["champions"] == ["ahri", "jayce"] and payload["obs_size"] == OBS_SIZE
+    assert "critic" not in payload and "magnet" not in payload
+
+
+def test_full_roster_training_and_public_bots():
+    cfg = Recipe(envs=96, width=12, critic_width=10, threads=2, chunk=3, chunks=2, minibatch=32)
+    specs = [load_champion(name, limit=.35) for name in CHAMPIONS]
+    trainer = Trainer(cfg, specs, "cpu", 24)
+    obs, legal = trainer.batch.observe()
+    slots = [FIELDS[f"own_champion_{name}"] for name in CHAMPIONS]
+    assert (obs[:, :, slots].sum(axis=2) == 1).all()
+    assert (obs[:, :, slots].sum(axis=(0, 1)) > 0).all()
+    openings = paired_openings(specs, 8, np.random.default_rng(44), 2)
+    sample = Batch(specs, len(openings), mirror=False)
+    sample.seeds(openings.tolist())
+    assert (sample.observe()[0][:, :, slots].sum(axis=(0, 1)) > 0).all()
+    np.testing.assert_array_equal(openings, paired_openings(specs, 8, np.random.default_rng(44), 2))
+
+    for turn in range(12):
+        obs, legal = trainer.batch.observe()
+        result = []
+        for seat in (0, 1):
+            seeds = np.arange(cfg.envs)
+            bot = actions("AggressiveQE", obs[:, seat], legal[:, seat], seeds, turn)
+            assert legal[seeds, seat, bot[:, 0]].all()
+            np.testing.assert_array_equal(bot, actions("AggressiveQE", obs[:, seat], legal[:, seat], seeds, turn))
+            result.append(bot)
+        trainer.batch.advance(np.stack(result, axis=1))
+
+    metrics, combat = trainer.train_step()
+    assert all(np.isfinite(v) for v in metrics.values()) and len(combat)
+    assert trainer.policy_payload()["champions"] == list(CHAMPIONS)
+
+
+def test_indefinite_run_sigint_and_auto_resume(tmp_path):
+    run_path = tmp_path/"run"
+    metrics = run_path/"logs"/"metrics.jsonl"
+    command = [sys.executable, "-m", "ataraxos", "--updates", "0", "--auto-resume", "--out", str(run_path)]
+    env = os.environ | {"MPLCONFIGDIR": str(tmp_path/"mpl")}
+
+    def until_update(options, minimum, tag):
+        log = tmp_path/f"{tag}.log"
+        with log.open("w", encoding="utf-8") as stdout, subprocess.Popen(
+                command + options, cwd=ROOT, env=env, stdout=stdout, stderr=subprocess.STDOUT) as process:
+            timeout = time.monotonic() + 40
+            try:
+                while process.poll() is None and time.monotonic() < timeout:
+                    recent = rows(metrics)
+                    if recent and recent[-1]["update"] >= minimum:
+                        break
+                    time.sleep(.02)
+                else:
+                    pytest.fail(f"Trainer did not reach update {minimum}: {log.read_text()}")
+                process.send_signal(signal.SIGINT)
+                assert process.wait(timeout=30) == 0, log.read_text()
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=10)
+        output = log.read_text()
+        assert "收到 Ctrl+C" in output
+        startup = next(json.loads(line) for line in output.splitlines() if line.startswith('{"run":'))
+        state = torch.load(run_path/"training.pt", map_location="cpu", weights_only=True)
+        assert state["update"] >= minimum
+        assert (run_path/"snapshots"/f"policy-{state['update']:05d}.pt").is_file()
+        assert (run_path/"plots"/"dashboard.png").is_file()
+        return startup, state
+
+    initial = ["--device", "cpu", "--champions", "aatrox", "--limit", ".25", "--eval-pairs", "1",
+               "--seed", "31", "--envs", "4", "--set", "width=12", "--set", "critic_width=12",
+               "--set", "chunk=4", "--set", "chunks=2", "--set", "minibatch=4", "--set", "threads=1"]
+    startup, first = until_update(initial, 2, "initial")
+    assert not startup["resume"]
+    override = ["--champions", "zed", "--envs", "5", "--seed", "66", "--set", "width=20",
+                "--eval-pairs", "0", "--device", "cuda:999"]
+    startup, resumed = until_update(override, first["update"] + 1, "resume")
+    assert startup["resume"] and startup["auto_resume"] and startup["update"] == first["update"]
+    for key in ("spec", "config", "seed", "panel", "device"):
+        assert resumed[key] == first[key]
+    assert [row["update"] for row in rows(metrics)] == list(range(1, resumed["update"] + 1))
 
 
 def test_scripts_evaluation_replay_and_pose_sources():
-    cfg = Recipe(envs=4,width=16,threads=1)
+    cfg = Recipe(envs=4,width=16,threads=1,privileged_critic=False)
     spec = load_spec(limit=.25)
     trainer = Trainer(cfg,spec,"cpu",22)
     obs, mask = trainer.batch.observe()
@@ -138,7 +392,7 @@ def test_default_1500_round_schedule_reaches_the_tail_on_the_last_update():
     from ataraxos.run import parser
 
     args = parser().parse_args([])
-    cfg = Recipe()
+    cfg = Recipe(magnet_mode="uniform")
     assert args.updates == cfg.anneal == 1500
     assert args.eval_every == cfg.snapshot_every == 50
     start_lr, start_magnets = cfg.schedule(0)
@@ -147,3 +401,6 @@ def test_default_1500_round_schedule_reaches_the_tail_on_the_last_update():
     assert start_magnets == pytest.approx([cfg.alpha,cfg.alpha_dir,cfg.alpha_dist])
     assert end_lr == pytest.approx(cfg.lr_floor*cfg.lr)
     assert end_magnets == (cfg.alpha_tail,)*3
+    adaptive = Recipe()
+    assert adaptive.schedule(0)[1] == adaptive.schedule(args.updates-1)[1]
+    assert adaptive.schedule(0)[1][0] == adaptive.magnet_weight

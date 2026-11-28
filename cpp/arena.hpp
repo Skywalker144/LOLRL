@@ -11,6 +11,13 @@ namespace arena {
 constexpr double tau = 6.283185307179586;
 constexpr double eps = 1e-8;
 enum Cmd { NOOP, MOVE, ATTACK, Q, W, E, R, FLASH, STOP, CHASE, ATTACK_MOVE };
+enum class ChampionId { Aatrox, Darius, Renekton, Camille, Ahri, Jayce, Akali, Hwei, Syndra, Irelia, Ekko, Talon, Zed };
+constexpr std::array champion_names{"aatrox", "darius", "renekton", "camille", "ahri", "jayce", "akali", "hwei", "syndra",
+    "irelia", "ekko", "talon", "zed"};
+enum class Resource { None, Mana, Fury, Energy };
+constexpr std::array resource_names{"none", "mana", "fury", "energy"};
+enum class MarkKind { None, AkaliE, Irelia, ZedR, HweiSignature };
+constexpr std::array mark_names{"", "akali_e", "irelia", "zed_r", "hwei_signature"};
 enum Metric {
     Q1_CAST, Q2_CAST, Q3_CAST, Q1_HIT, Q2_HIT, Q3_HIT, Q1_SWEET, Q2_SWEET, Q3_SWEET,
     QE, QFLASH, E_EARLY, E_LATE, E_DEFENSE, E_OTHER, W_CAST, W_HIT, W_PULL, W_ESCAPE,
@@ -30,11 +37,26 @@ struct Vec {
 };
 inline Vec bearing(double radians) { return {std::cos(radians), std::sin(radians)}; }
 inline double mit(double resist) { return resist >= 0 ? 100/(100+resist) : 2 - 100/(100-resist); }
+struct Ability {
+    double cooldown = 1, cast = 0, cost = 0, range = 0, radius = 0, speed = 0;
+    double damage = 0, ad = 0, duration = 0, inner = 0, fraction = 0, angle = 0;
+    double bonus_ad = 0, empowered_damage = 0, empowered_ad = 0;
+    double return_damage = 0, return_speed = 0, return_bonus_ad = 0, charge_time = 0;
+    double initial_damage = 0, delay = 0, missile_range = 0;
+    double line_width = 0, bonus_range = 0, range_multiplier = 1;
+    double empowered_radius = 0, empowered_speed = 0;
+    double knockback = 0, mana_on_hit = 0, move_speed = 0, resists = 0, repeat_damage = 0;
+};
 struct Config {
+    ChampionId champion = ChampionId::Aatrox;
+    Resource resource_type = Resource::None;
+    double resource_max = 0, resource_regen = 0, aa_missile_speed = 0, followup_range = 0, armor_penetration = 0;
+    std::array<Ability,16> abilities{};
     double radius, spawn_min, spawn_max, hz, limit, tail_seconds;
     int decision_ticks, delay_ticks;
     double hp, hp5, ad, armor, mr, as, windup, speed, aa_range, body, pathing, select, aa_leash;
     double p_range, p_cd, p_damage, p_heal, p_reduce, p_sweet;
+    double p_ad, p_fraction, p_duration, p_mana, p_speed;
     double q_cast, q_window, q_recast, q_cd, q_damage, q_ad, q_ramp, q_sweet, q_air;
     double q1_length, q1_width, q1_sweet, q2_back, q2_front, q2_back_width, q2_front_width, q2_sweet;
     double q3_offset, q3_radius, q3_sweet;
@@ -68,11 +90,51 @@ struct Missile {
     Vec pos{}, dir{};
     double left = 0;
 };
+enum class MissileKind { None, AatroxW, AhriQ, AhriW, AhriE, AhriR, JayceQ, RangedAA,
+    AkaliE, TalonW, ZedQ, HweiQQ, HweiEQ, HweiEW, HweiR, SyndraE, SyndraR, EkkoQ, IreliaR };
+constexpr std::array missile_names{"", "aatrox_w", "ahri_q", "ahri_w", "ahri_e", "ahri_r", "jayce_q", "ranged_aa",
+    "akali_e", "talon_w", "zed_q", "hwei_qq", "hwei_eq", "hwei_ew", "hwei_r", "syndra_e", "syndra_r", "ekko_q", "irelia_r"};
+struct Projectile {
+    MissileKind kind = MissileKind::None;
+    Vec pos{}, dir{}, from{}, to{};
+    double left = 0, speed = 0, radius = 0, damage = 0, magic = 0;
+    bool returning = false, accelerated = false, hit = false, tracking = false, sunders = false;
+    double activate = 0, expires = 0;
+};
+constexpr int projectile_slots = 8;
+enum class ZoneKind { None, AatroxTether, DariusQ, CamilleW, CamilleCage, CamilleHook, JayceGate, JayceField, RenektonStorm,
+    DariusE, RenektonQ, AkaliQ, SyndraE, IreliaW, HweiEE };
+constexpr std::array zone_names{"", "aatrox_tether", "darius_q", "camille_w", "camille_cage", "camille_hook", "jayce_gate",
+    "jayce_field", "renekton_storm", "darius_e", "renekton_q", "akali_q", "syndra_e", "irelia_w", "hwei_ee"};
+struct Zone {
+    ZoneKind kind = ZoneKind::None;
+    Vec pos{}, dir{}, from{}, to{};
+    double radius = 0, left = 0, inner = 0, angle = 0;
+};
+constexpr int zone_slots = 3;
+enum class ObjectKind { None, AkaliRing, AkaliSmoke, IreliaBlade, IreliaWall, TalonBlades, ZedShadowW, ZedShadowR,
+    HweiSignature, HweiQW, HweiQE, HweiWQ, HweiWW, HweiEW, HweiR, SyndraSphere, EkkoW, EkkoQ, EkkoEcho, HweiEE };
+constexpr std::array object_names13{"", "akali_ring", "akali_smoke", "irelia_blade", "irelia_wall", "talon_blades", "zed_shadow_w",
+    "zed_shadow_r", "hwei_signature", "hwei_qw", "hwei_qe", "hwei_wq", "hwei_ww", "hwei_ew", "hwei_r",
+    "syndra_sphere", "ekko_w", "ekko_q", "ekko_echo", "hwei_ee"};
+constexpr int world_slots = 8, observed_objects = 4, rewind_ticks = 120;
+struct WorldObject {
+    ObjectKind kind = ObjectKind::None;
+    Vec pos{}, dir{}, to{};
+    double radius = 0, inner = 0, end = 0, at = 0, next = 0, damage = 0, speed = 0;
+    int stage = 0;
+    bool used = false;
+};
+struct TrailPoint { Vec pos{}; double hp = 0, damage = 0; };
 struct Tether {
     Vec anchor{}, dir{};
     double end = 0;
 };
-enum class Effect { Attack, Passive, QImpact, WHit, WEscape, WPull, Dash, Flash, Ultimate, Heal };
+enum class Effect {
+    Attack, Passive, QImpact, WHit, WEscape, WPull, Dash, Flash, Ultimate, Heal,
+    ShieldAbsorb, ShieldBreak, Charm, Stun, Knockback, FormChange, Bloodrage, TrueDmg,
+    SkillImpact, ProjectileImpact, ArmorShred, Fear, Root
+};
 struct VisualEvent {
     Effect effect;
     int seat;
@@ -80,6 +142,9 @@ struct VisualEvent {
     double physical = 0, magic = 0, heal = 0;
     int stage = 0;
     bool hit = false, sweet = false;
+    double amount = 0;
+    const char* kind = "";
+    Zone cast_zone{};
 };
 struct Swing {
     Vec direction{}, target{};
@@ -101,11 +166,31 @@ struct Fighter {
     int cast = NOOP, q_stage = 0, impact_stage = 0, trail_cmd = NOOP;
     int motion = NOOP, last_cmd = NOOP, last_dir = 0, last_dist = 0;
     bool aa_empowered = false, flash_used = false, dash = false, pull = false;
+    double resource = 0, shield_phys = 0, shield_magic = 0, shield_all = 0, shield_end = 0;
+    double stun = 0, charm = 0, knockback = 0, untargetable = 0, pull_speed = 0;
+    double slow_amount = 0, slow_start = 0, last_combat = 0, speed_end = 0, speed_start = 0, speed_bonus = 0;
+    double buff_end = 0, aa_boost_end = 0, stacks_end = 0, stack_tick = 0, boost_end = 0, shred_end = 0, shred_armor = 0, shred_mr = 0;
+    double incoming_physical = 0, incoming_magic = 0;
+    double aura_end = 0, aura_tick = 0, e_window = 0, wall_hang = 0, r_next = 0, cage_end = 0, caged_end = 0;
+    double gate_end = 0, dash_speed = 0;
+    Vec cage_center{}, gate_pos{}, gate_dir{}, hook_point{};
+    std::array<double,3> alt_ready{};
+    int form = 0, stacks = 0, r_charges = 0, w_charges = 0, aa_boost = 0, dash_skill = NOOP;
+    bool cast_empowered = false, dash_hit = false, gate_used = false, speed_decay = false;
+    Vec seen_pos{}, cast_target{}, blade_dir{}, echo_pos{};
+    double fear = 0, root = 0, channel = 0, stealth = 0, reveal_end = 0;
+    double mark_end = 0, mark_damage = 0, damage_taken = 0, echo_heal = 0;
+    double recast_r = 0, extra_tick = 0, extra_end = 0, extra_damage = 0;
+    MarkKind mark_kind = MarkKind::None;
+    int hwei_book = 0, cast_variant = 0, q_hits = 0;
+    std::array<double,8> wall_ready{};
 };
 struct Frame {
     std::array<Fighter,2> p{};
     std::array<Missile,2> missile{};
     std::array<Tether,2> tether{};
+    std::array<std::array<Projectile,projectile_slots>,2> projectiles{};
+    std::array<std::array<WorldObject,world_slots>,2> objects{};
 };
 struct Clock {
     std::uint64_t rng = 0;
@@ -129,26 +214,54 @@ constexpr std::array<const char*,11> object_names = {
     "missile", "missile_x", "missile_y", "missile_dx", "missile_dy", "missile_left",
     "tether", "tether_x", "tether_y", "tether_dx", "tether_dy"
 };
-constexpr int obs_size = globals.size() + 2*player_names.size() + 2*(object_names.size()+1) + 16;
+constexpr std::array extra_player_names{
+    "champion_aatrox", "champion_darius", "champion_renekton", "champion_camille", "champion_ahri", "champion_jayce",
+    "resource", "resource_mana", "resource_fury", "empowered_fury", "shield_phys", "shield_magic", "shield_all",
+    "form", "alt_q_cd", "alt_w_cd", "alt_e_cd", "stacks", "buff_left", "q2_ready", "wall_hang", "untargetable",
+    "cage", "r_charges", "charm", "w_charges", "gate", "gate_x", "gate_y", "gate_dx", "gate_dy", "stun",
+    "knockback", "e_recast"
+};
+constexpr std::array projectile_fields{"kind", "x", "y", "dx", "dy", "left", "radius", "returning", "accelerated"};
+constexpr std::array zone_fields{"kind", "x", "y", "dx", "dy", "left", "radius", "inner", "angle", "to_x", "to_y"};
+constexpr int legacy_obs_size = globals.size() + 2*player_names.size() + 2*(object_names.size()+1) + 16;
+constexpr int roster6_obs_size = legacy_obs_size + 2*(extra_player_names.size()
+    + projectile_slots*projectile_fields.size() + zone_slots*zone_fields.size());
+constexpr std::array roster13_player_fields{"champion_akali", "champion_hwei", "champion_syndra", "champion_irelia", "champion_ekko",
+    "champion_talon", "champion_zed", "resource_energy", "visible", "stealth", "hwei_book", "mark_kind", "mark_left",
+    "mark_damage", "fear", "root", "channel", "ekko_4s_x", "ekko_4s_y", "ekko_4s_heal"};
+constexpr std::array world_object_fields{"kind", "x", "y", "dx", "dy", "to_x", "to_y", "radius", "left", "activate", "stage"};
+constexpr int obs_size = roster6_obs_size + 2*(roster13_player_fields.size()+observed_objects*world_object_fields.size());
 using Obs = std::array<float,obs_size>;
 using Mask = std::array<bool,8>;
 
 class Game {
 public:
     explicit Game(const Config& config, std::uint64_t seed = 0, bool render = false);
+    Game(const Config& first, const Config& second, std::uint64_t seed, bool render);
+    void set_matchup(const Config& first, const Config& second) { seats = {&first,&second}; }
+    const Config& config(int seat) const { return *seats[seat]; }
     void reset(std::uint64_t seed);
     void scenario(std::array<Vec,2> positions, std::array<double,2> hp);
     void advance(const std::array<Action,2>& actions, int ticks, std::array<bool,2> apply = {true,true});
     void continue_ticks(int ticks);
     Action action(int seat, int cmd, int direction, int distance, bool mirror) const;
     Action point(int cmd, Vec target, int seat) const;
-    void observe(int seat, bool mirror, float* out, bool* mask) const;
+    void observe(int seat, bool mirror, float* out, bool* mask, bool privileged = false) const;
     double now() const { return clock.tick / c.hz; }
     double history_now() const { return std::max(0, clock.tick-c.delay_ticks)/c.hz; }
-    double ad(const Fighter& p, double t) const { return c.ad * (1 + (p.r_end > t ? c.r_ad : 0)); }
-    double ms_bonus(const Fighter& p, double t) const;
-    double ms(const Fighter& p, double t) const;
-    double range(const Fighter& a, const Fighter& b, double t) const;
+    double ad(int seat, const Fighter& p, double t) const;
+    double bonus_ad(int seat, const Fighter& p, double t) const;
+    double ms_bonus(int seat, const Fighter& p, double t) const;
+    double ms(int seat, const Fighter& p, double t) const;
+    double range(int seat, const Fighter& a, const Fighter& b, double t, double enemy_time) const;
+    double body(int seat, const Fighter& p, double t) const;
+    double hp_max(int seat, const Fighter& p, double t) const;
+    double attack_speed(int seat, const Fighter& p, double t) const;
+    double attack_range(int seat, const Fighter& p, double t) const;
+    bool visible(int seat, const Fighter& p, double t) const;
+    TrailPoint four_seconds_ago(int seat) const;
+    const Ability& ability(int seat, const Fighter& p, int cmd) const;
+    std::array<Zone,zone_slots> zones(const Frame& frame, int seat, double t) const;
     const Frame& delayed() const { return history[(std::max(0, clock.tick-c.delay_ticks))%history.size()]; }
     const Visuals& visual_state() const { return *visual; }
     const Config& c;
@@ -157,14 +270,41 @@ public:
     Stats stats{};
     std::vector<Frame> history;
     std::vector<double> distances;
+    std::array<std::array<TrailPoint,rewind_ticks+1>,2> recent_trail{};
 private:
+    std::array<const Config*,2> seats;
     std::unique_ptr<Visuals> visual;
     double random();
-    Vec clamp(Vec pos) const;
-    void mask(int seat, const Fighter& other, bool* out) const;
+    Vec clamp(int seat, Vec pos) const;
+    Vec known_position(int seat, const Fighter& historical, double time) const;
+    void mask(int seat, const Fighter& other, bool* out, double enemy_time) const;
     void cast(int i, const Action& a, double t, const Mask& legal);
     void tick();
     void start_attack(int i, double t);
     bool threatened(int i, double t) const;
+    void cast_kit(int seat, const Action& action, double t);
+    struct Combat;
+    void resolve_kit(int seat, Combat& combat);
+    void resolve_projectiles(int seat, Combat& combat);
+    bool mage_legal(int seat, int command, const Fighter& opponent, double t) const;
+    void cast_mage(int seat, const Action& action, double t);
+    void resolve_mage(int seat, Combat& combat);
+    void mage_basic(int seat, Combat& combat, double& magic);
+    void mage_passive(int seat, Combat& combat, double& magic, int source);
+    void resolve_mage_projectiles(int seat, Combat& combat);
+    bool assassin_legal(int seat, int command, const Fighter& opponent, double t, double enemy_time) const;
+    void cast_assassin(int seat, const Action& action, double t);
+    void resolve_assassin(int seat, Combat& combat);
+    void resolve_assassin_projectiles(int seat, Combat& combat);
+    void assassin_basic(int seat, Combat& combat, int boost, double& magic);
+    void assassin_mark(int seat, double t);
+    WorldObject* place(int seat, WorldObject object);
+    WorldObject* find_object(int seat, ObjectKind kind, double t);
+    const WorldObject* find_object(int seat, ObjectKind kind, double t) const;
+    void conceal(int seat, double t);
+    void empower_fury(Fighter& fighter, double at, double amount, double max_hp);
+    Projectile* launch(int seat, Projectile missile);
+    void apply_dash(int seat, Vec goal, double speed, int skill, double t);
+    void emit(VisualEvent event);
 };
 }
