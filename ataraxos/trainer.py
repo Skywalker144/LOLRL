@@ -12,13 +12,14 @@ import torch
 from torch.nn import functional as F
 
 from .arena import Batch, CHAMPIONS, FIELDS, METRICS, OBS_SIZE, SEAT_METRICS, spec_champions
-from .learning import auxiliary_targets, lambda_returns, masked_mean, objective, segments
+from .learning import Recipe, auxiliary_targets, lambda_returns, masked_mean, objective, segments
 from .policy import Factorized, LOGITS, Policy, PrivilegedCritic, logs, reset_hidden
 
 CHECKPOINT_VERSION = 3
 PREFIX_ENCODING = "bf16-zlib"
 HP_DIFF = METRICS.index("hp_diff")
 DURATION_IDX = METRICS.index("duration")
+KILL_IDX = METRICS.index("kill")
 DISTANCE_IDX = METRICS.index("distance")
 TAIL_DISTANCE_IDX = METRICS.index("tail_distance")
 SEAT_INDEX = {name: i for i, name in enumerate(SEAT_METRICS)}
@@ -26,6 +27,24 @@ COMBAT_COUNTS = {"aa_hits": "aa_hit", "passive_hits": "passive_hit", "q_casts": 
                  "w_casts": "w_cast", "r_casts": "r_cast"}
 CHAMPION_SLOTS = np.asarray([FIELDS[f"own_champion_{name}"] for name in CHAMPIONS], dtype=np.int64)
 PFSP_WINDOW = 64
+
+
+def terminal_rewards(done, outcome, stats, limit, cfg):
+    """Return the two seats' training rewards for completed matches."""
+    s0 = np.zeros(done.shape, dtype=np.float32)
+    s1 = np.zeros_like(s0)
+    result = outcome[done]
+    s0[done], s1[done] = result, 1.0 - result
+    kills = stats[:, KILL_IDX].astype(bool)
+    if cfg.timeout_value >= 0.0:
+        timeout = done & ~kills
+        s0[timeout] = s1[timeout] = cfg.timeout_value
+    if cfg.kill_time_bonus:
+        killed = done & kills
+        decay = 1.0 - cfg.kill_time_bonus * np.clip(stats[killed, DURATION_IDX] / limit, 0.0, 1.0)
+        s0[killed] *= decay
+        s1[killed] *= decay
+    return s0, s1
 
 
 def cpu_weights(model):
@@ -116,7 +135,8 @@ class Trainer:
         self.size = cfg.envs * 2
         self.steps = cfg.chunk * cfg.chunks
         a = (spec if isinstance(spec, dict) else spec[0])["arena"]
-        horizon = math.ceil(math.ceil(a["limit"] * a["hz"]) / a["decision_ticks"])
+        self.limit = a["limit"]
+        horizon = math.ceil(math.ceil(self.limit * a["hz"]) / a["decision_ticks"])
         self.prefix = torch.zeros((self.size, horizon, OBS_SIZE), device=self.device)
         self.prefix_priv = torch.zeros_like(self.prefix) if self.critic else None
         self.age = np.zeros(self.size, dtype=np.int64)
@@ -257,13 +277,13 @@ class Trainer:
             done, outcome, stats, seat_stats = self.batch.advance(
                 actions[k].cpu().numpy().reshape(-1, 2, 3), seat_stats=True)
             if done.any():
+                scores[k, ::2], scores[k, 1::2] = terminal_rewards(done, outcome, stats, self.limit, self.cfg)
                 heroes = obs[done][:, :, CHAMPION_SLOTS].argmax(axis=2)
                 match_stats = stats[done]
                 finished_matches.append((heroes, outcome[done], match_stats, seat_stats[done]))
                 tactic.append(match_stats)
             d = np.repeat(done, 2)
             ends[k] = d
-            scores[k, ::2], scores[k, 1::2] = outcome, 1 - outcome
             obs, legal = self.batch.observe()
             diff = obs[:, 0, FIELDS["own_hp"]] - obs[:, 1, FIELDS["own_hp"]]
             diff[done] = stats[done, HP_DIFF]
@@ -534,8 +554,13 @@ class Trainer:
             specs = (spec,) if isinstance(spec, dict) else spec
             return tuple({"champion": "aatrox"} | item for item in specs)
 
+        try:
+            config = dict(timeout_value=Recipe.timeout_value, kill_time_bonus=Recipe.kill_time_bonus) | data["config"]
+            Recipe(**config).validate()
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("Invalid checkpoint recipe") from exc
         same_spec = normalized(data["spec"]) == normalized(self.spec)
-        if data["config"] != asdict(self.cfg) or not same_spec or data["seed"] != self.seed:
+        if config != asdict(self.cfg) or not same_spec or data["seed"] != self.seed:
             raise ValueError("Checkpoint recipe, game specification, and seed must match")
         age = data["age"].numpy().copy()
         if age.shape != self.age.shape or np.any((age < 0) | (age > self.prefix.shape[1])):

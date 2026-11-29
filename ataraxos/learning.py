@@ -56,6 +56,8 @@ class Recipe:
     aim_bias: float = 1.1
     bf16: bool = True
     compile: bool = False
+    timeout_value: float = -1.0
+    kill_time_bonus: float = 0.0
 
     def validate(self):
         if min(self.envs, self.threads, self.width, self.chunk, self.chunks, self.minibatch, self.anneal,
@@ -72,6 +74,10 @@ class Recipe:
                 and self.lr > 0 and 0 < self.lr_floor <= 1 and self.grad_clip > 0
                 and self.delta > 0 and self.epsilon_max > 0 and 0 < self.ppo_clip < 1):
             raise ValueError("Invalid training coefficients")
+        if not (self.timeout_value == -1.0 or 0.0 <= self.timeout_value <= 1.0):
+            raise ValueError("timeout_value must be -1.0 or in [0.0, 1.0]")
+        if not 0.0 <= self.kill_time_bonus < 1.0:
+            raise ValueError("kill_time_bonus must be in [0.0, 1.0)")
         return self
 
     def schedule(self, i):
