@@ -17,7 +17,7 @@ from ataraxos.evaluation import evaluate, load_model, paired_openings, replay, w
 from ataraxos.learning import Recipe, clipped_surrogate, lambda_returns, segments
 from ataraxos.policy import (DISTANCE, DIRECTION, Factorized, LOGITS, Policy, PrivilegedCritic,
                              divergence, logs, reset_hidden)
-from ataraxos.trainer import Trainer
+from ataraxos.trainer import Trainer, terminal_rewards
 
 torch.set_num_threads(1)
 
@@ -91,6 +91,34 @@ def test_undiscounted_returns_respect_draw_termination_and_bootstrap():
     np.testing.assert_allclose(lambda_returns(v,s,d,0), [[.1,.2],[1,.3],[.5,.4],[.1,.5]])
 
 
+@pytest.mark.parametrize("field, value", [
+    ("timeout_value", -.5), ("timeout_value", 1.01), ("timeout_value", np.nan),
+    ("kill_time_bonus", -.1), ("kill_time_bonus", 1.), ("kill_time_bonus", np.inf),
+])
+def test_recipe_rejects_invalid_terminal_reward_parameters(field, value):
+    with pytest.raises(ValueError, match=field):
+        Recipe(**{field: value}).validate()
+
+
+def test_terminal_rewards_preserve_default_scores_and_shape_completed_matches():
+    done = np.array([False, True, True, True, True, True, True, True, True])
+    outcome = np.array([np.nan, 1., .5, 1., 0., .5, 1., 0., 1.], dtype=np.float32)
+    stats = np.zeros((len(done), len(METRICS)))
+    stats[:, METRICS.index("kill")] = [1, 0, 0, 1, 1, 1, 1, 1, 1]
+    stats[:, METRICS.index("duration")] = [np.nan, 60., 60., 0., 30., 30., 60., 90., -1.]
+
+    legacy = terminal_rewards(done, outcome, stats, 60., Recipe().validate())
+    np.testing.assert_array_equal(legacy, [[0., 1., .5, 1., 0., .5, 1., 0., 1.],
+                                           [0., 0., .5, 0., 1., .5, 0., 1., 0.]])
+    cfg = Recipe(timeout_value=0.0, kill_time_bonus=0.1).validate()
+    s0, s1 = terminal_rewards(done, outcome, stats, 60., cfg)
+    assert s0.dtype == s1.dtype == np.float32
+    np.testing.assert_allclose(s0, [0., 0., 0., 1., 0., .475, .90, 0., 1.])
+    np.testing.assert_allclose(s1, [0., 0., 0., 0., .95, .475, 0., .90, 0.])
+    payoffs = terminal_rewards(done, outcome, stats, 60., Recipe(timeout_value=1.0).validate())
+    np.testing.assert_array_equal(np.asarray(payoffs)[:, 1:3], np.ones((2, 2)))
+
+
 def test_gru_chunk_shuffle_and_per_seat_reset():
     torch.manual_seed(42)
     model = Policy(width=16, layers=2)
@@ -155,12 +183,12 @@ def test_legacy_policy_loader_uses_unchanged_observation_prefix(version, width):
         torch.testing.assert_close(restored, original, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("legacy_spec", [False, True])
-def test_training_checkpoint_serializes_exactly_and_log_metrics_finite(tmp_path, legacy_spec):
+@pytest.mark.parametrize("legacy_metadata", [False, True])
+def test_training_checkpoint_serializes_exactly_and_log_metrics_finite(tmp_path, legacy_metadata):
     cfg = Recipe(envs=4, width=16, layers=1, chunk=4, chunks=2, minibatch=4, threads=1,
                  historical=.8, snapshot_every=1, pool_size=1, critic_width=16, archive_every=1, archive_size=2)
     spec = load_spec(limit=.4)
-    saved_spec = {k:v for k,v in spec.items() if not legacy_spec or k != "champion"}
+    saved_spec = {k:v for k,v in spec.items() if not legacy_metadata or k != "champion"}
     trainer = Trainer(cfg, saved_spec, "cpu", 5)
     metrics, tactics = trainer.train_step()
     assert all(np.isfinite(x) for x in metrics.values())
@@ -173,7 +201,10 @@ def test_training_checkpoint_serializes_exactly_and_log_metrics_finite(tmp_path,
             aligned = trainer.magnet.rehydrate(prefix, torch.tensor([age]))
             torch.testing.assert_close(trainer.h_mag[:, i:i+1], aligned)
     path = tmp_path/"training.pt"
-    save(path,trainer.state())
+    state = trainer.state()
+    if legacy_metadata:
+        del state["config"]["timeout_value"], state["config"]["kill_time_bonus"]
+    save(path, state)
     restored = Trainer(cfg,spec,"cpu",5)
     restored.restore(torch.load(path,weights_only=True))
     for a,b in zip(trainer.batch.observe(),restored.batch.observe()):
@@ -189,6 +220,18 @@ def test_training_checkpoint_serializes_exactly_and_log_metrics_finite(tmp_path,
     assert trainer.pfsp_outcomes == restored.pfsp_outcomes
     assert trainer.eligible_opponents() == restored.eligible_opponents()
     np.testing.assert_array_equal(trainer.assignment, restored.assignment)
+
+
+def test_training_checkpoint_rejects_invalid_or_mismatched_recipe():
+    cfg = Recipe(envs=1, width=8, threads=1, privileged_critic=False)
+    trainer = Trainer(cfg, load_spec(limit=.4), "cpu", 5)
+    state = trainer.state()
+    for config in (None, {}, state["config"] | {"timeout_value": -.5},
+                   state["config"] | {"kill_time_bonus": "0.1"}, state["config"] | {"extra": 0}):
+        with pytest.raises(ValueError, match="recipe"):
+            trainer.restore(state | {"config": config})
+    with pytest.raises(ValueError, match="must match"):
+        trainer.restore(state | {"config": state["config"] | {"timeout_value": 0.0}})
 
 
 @pytest.mark.parametrize("privileged_critic", [False, True])
@@ -314,7 +357,8 @@ def test_seat_spell_counts_survive_checkpoint_and_reset():
 
 
 def test_roster_attributes_attack_and_kill_to_the_acting_champion(monkeypatch):
-    cfg = Recipe(envs=1, width=12, critic_width=10, threads=1, chunk=4, chunks=2, minibatch=4)
+    cfg = Recipe(envs=1, width=12, critic_width=10, threads=1, chunk=4, chunks=2, minibatch=4,
+                 kill_time_bonus=.1)
     arena = {"spawn_min": 140, "spawn_max": 140, "limit": 2}
     specs = [load_spec(**arena), load_champion("darius", **arena)]
     specs[1]["stats"].update(hp=40, hp_growth=0, armor=0, armor_growth=0)
@@ -334,6 +378,25 @@ def test_roster_attributes_attack_and_kill_to_the_acting_champion(monkeypatch):
     assert winners["combat_games"] == losers["combat_games"] == 1
     assert rollout.tactics[0, METRICS.index("aa_hit")] == 1
     assert rollout.tactics[0, METRICS.index("kill")] == 1
+    assert winners["cross_wins"] == 1.0 and losers["cross_wins"] == 0.0
+    duration = rollout.tactics[0, METRICS.index("duration")]
+    assert rollout.target[rollout.done[:, aatrox], aatrox].item() == pytest.approx(1.0 - .1 * duration / 2.)
+    assert rollout.target[rollout.done[:, 1 - aatrox], 1 - aatrox].item() == 0.0
+
+
+def test_timeout_rewards_change_rollout_targets_and_preserve_match_results(monkeypatch):
+    cfg = Recipe(envs=1, width=8, threads=1, chunk=4, chunks=1, historical=0., privileged_critic=False,
+                 timeout_value=0.0, kill_time_bonus=.1)
+    trainer = Trainer(cfg, load_spec(limit=.25), "cpu", 5)
+    trainer.assignment[0, 0] = 0
+    monkeypatch.setattr(trainer.policy, "sample", lambda *args: torch.zeros((2, 3), dtype=torch.int32))
+
+    rollout = trainer.collect()
+    assert rollout.done.sum() == 2
+    np.testing.assert_array_equal(rollout.target[rollout.done].numpy(), [0., 0.])
+    aatrox = rollout.roster["champions"]["aatrox"]
+    assert aatrox["games"] == 2 and aatrox["wins"] == 1.0
+    assert list(trainer.pfsp_outcomes[0]) == [.5]
 
 
 def test_full_roster_training_and_public_bots():
