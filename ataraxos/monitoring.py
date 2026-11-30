@@ -1,5 +1,6 @@
 """One Dark plots from the persisted metric streams."""
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -7,8 +8,9 @@ import matplotlib
 matplotlib.use("Agg")
 from matplotlib import pyplot as plt, font_manager
 from matplotlib.colors import LinearSegmentedColormap
+from matplotlib.ticker import MaxNLocator, PercentFormatter
 
-from .arena import CHAMPIONS
+from .arena import CHAMPIONS, Cmd, NUM_CMDS, NUM_DIRS, NUM_DISTS
 from .artifacts import atomic, rows
 from .evaluation import wilson
 
@@ -18,6 +20,9 @@ CHAMPION_ZH = {
     "ahri": "阿狸", "jayce": "杰斯", "akali": "阿卡丽", "hwei": "异画师",
     "syndra": "辛德拉", "irelia": "艾瑞莉娅", "ekko": "艾克", "talon": "泰隆", "zed": "劫",
 }
+COMMANDS = ((Cmd.MOVE, "MOVE"), (Cmd.ATTACK, "AA"), (Cmd.Q, "Q"), (Cmd.W, "W"),
+            (Cmd.E, "E"), (Cmd.R, "R"), (Cmd.FLASH, "FLASH"))
+REFERENCE = "#768398"
 
 
 def style():
@@ -61,24 +66,71 @@ def style():
     })
 
 
-def series(ax, title, data, keys, *, normalized=False):
-    ax.set_title(title, loc="left")
-    for i, (key, label) in enumerate(keys):
-        xy = [(r["update"],r[key]) for r in data if r.get(key) is not None]
+def _trend(ax, x, y, label, color, fmt):
+    label = f"{label}  {y[-1]:{fmt}}"
+    if len(y) >= 15:
+        ax.plot(x, y, color=color, alpha=.22, lw=.9)
+        span = min(101, max(5, round(len(y) * .04)))
+        end = np.arange(1, len(y) + 1)
+        start = np.maximum(end - span, 0)
+        origin = y[0]
+        cumulative = np.concatenate(([0.], np.cumsum(np.asarray(y) - origin)))
+        y = origin + (cumulative[end] - cumulative[start]) / (end - start)
+    return ax.plot(x, y, color=color, label=label, lw=1.9, marker="." if len(x) < 5 else "")[0]
+
+
+def _lines(ax, data, keys, fmt, *, offset=0):
+    handles = []
+    for i, (key, label) in enumerate(keys, start=offset):
+        xy = [(r["update"], r[key]) for r in data if r.get(key) is not None and math.isfinite(r[key])]
         if xy:
             x, y = zip(*xy)
-            ax.plot(x,y,color=COLORS[i % len(COLORS)],label=label,lw=1.6,marker="." if len(x)<5 else "")
-    if normalized:
-        ax.set_ylim(-.03,1.03)
+            handles.append(_trend(ax, x, y, label, COLORS[i % len(COLORS)], fmt))
+    return handles
+
+
+def _legend(ax, handles):
+    if handles:
+        ax.legend(handles=handles, loc="best", fontsize=8, ncols=2 if len(handles) > 4 else 1)
+
+
+def _update_axis(ax):
     ax.set_xlabel("更新轮次")
+    ax.xaxis.set_major_locator(MaxNLocator(integer=True))
     ax.grid(alpha=.66)
-    if ax.lines:
-        ax.legend(loc="best", fontsize=8)
 
 
-def figure(rows_n, cols_n, title, *, cell_w=4.55, cell_h=3.0):
-    fig, ax = plt.subplots(rows_n, cols_n, figsize=(cols_n*cell_w, rows_n*cell_h), layout="constrained")
-    fig.suptitle(title, fontsize=19, color="#c8ccd4", fontweight="bold")
+def series(ax, title, data, keys, *, normalized=False, fmt=None, right=(), right_normalized=False):
+    ax.set_title(title, loc="left")
+    handles = _lines(ax, data, keys, fmt or (".1%" if normalized else ".3g"))
+    if normalized:
+        ax.set_ylim(-.03, 1.03)
+    _update_axis(ax)
+    ax.ticklabel_format(axis="y", useOffset=False)
+    second = None
+    if right:
+        second = ax.twinx()
+        ax.set_zorder(second.get_zorder() + 1)
+        ax.patch.set_visible(False)
+        second.patch.set_visible(True)
+        handles += _lines(second, data, right, ".1%" if right_normalized else ".3g", offset=len(keys))
+        if right_normalized:
+            second.set_ylim(-.03, 1.03)
+        second.tick_params(axis="y", colors=COLORS[len(keys)])
+        second.ticklabel_format(axis="y", useOffset=False)
+    _legend(ax, handles)
+    if not handles:
+        ax.text(.5, .5, "暂无数据", ha="center", va="center", color=REFERENCE, transform=ax.transAxes)
+    return second
+
+
+def figure(rows_n, cols_n, title, status, *, cell_w=4.65, cell_h=3.1):
+    height = rows_n * cell_h
+    fig = plt.figure(figsize=(cols_n * cell_w, height + .72), layout="constrained")
+    header, body = fig.subfigures(2, 1, height_ratios=(.72, height))
+    header.text(.5, .69, title, ha="center", va="center", fontsize=19, color="#c8ccd4", fontweight="bold")
+    header.text(.5, .20, status, ha="center", va="center", fontsize=10)
+    ax = body.subplots(rows_n, cols_n, squeeze=False)
     return fig, ax.ravel()
 
 
@@ -89,20 +141,57 @@ def save(fig, folder, name):
         plt.close(fig)
 
 
-def _run_champions(run, train):
-    meta_file = run/"run.json"
-    if meta_file.is_file():
-        try:
-            champs = json.loads(meta_file.read_text(encoding="utf-8")).get("champions")
-            if isinstance(champs, list) and champs:
-                return champs
-        except (OSError, ValueError):
-            pass
+def _run_meta(run):
+    try:
+        return json.loads((run/"run.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _run_champions(meta, train):
+    if meta.get("champions"):
+        return meta["champions"]
     for row in reversed(train):
         champs = (row.get("roster") or {}).get("champions")
         if champs:
             return [name for name in CHAMPIONS if name in champs]
     return ["aatrox"]
+
+
+def _run_status(config, train, evals):
+    latest = train[-1] if train else {}
+    update = latest.get("update", evals[-1]["update"] if evals else 0)
+    parts = [f"第 {update:,} 轮"]
+    if latest.get("elapsed") is not None:
+        parts.append(f"已运行 {latest['elapsed'] / 3600:.1f}h")
+    if mode := config.get("magnet_mode"):
+        detail = []
+        if mode.startswith("emagnet_") and "magnet_ema" in config:
+            detail.append(f"ema={config['magnet_ema']:g}")
+        if mode.startswith("window_"):
+            if "magnet_window" in config:
+                detail.append(f"w={config['magnet_window']}")
+            if "magnet_interval" in config:
+                detail.append(f"every={config['magnet_interval']}")
+        if mode != "uniform" and "magnet_warmup" in config:
+            detail.append(f"warmup={config['magnet_warmup']}")
+        recipe = " / ".join(filter(None, (config.get("algo"), mode)))
+        parts.append(f"{recipe} ({', '.join(detail)})" if detail else recipe)
+    elif config.get("algo"):
+        parts.append(config["algo"])
+    if latest.get("lr") is not None:
+        parts.append(f"lr={latest['lr']:.2e}")
+    return " · ".join(parts)
+
+
+def _command_shares(train):
+    data = []
+    for r in train:
+        counts = (r.get("roster") or {}).get("cmd_counts") or []
+        total = sum(counts)
+        if total and len(counts) > Cmd.FLASH:
+            data.append({"update": r["update"], **{label: counts[cmd] / total for cmd, label in COMMANDS}})
+    return data
 
 
 def _placeholder(ax, title, message):
@@ -112,24 +201,48 @@ def _placeholder(ax, title, message):
     ax.set_yticks([])
 
 
-def _render_evaluation(evals, folder):
-    fig, ax = figure(2, 2, "固定种子评测与种群博弈", cell_w=6.2, cell_h=4.1)
-    ax[0].set_title("EMA 对脚本的胜率及 95% Wilson 区间", loc="left")
-    if evals:
-        x = [r["update"] for r in evals]
-        for c, name in zip(COLORS, evals[0]["bots"]):
-            scores = [r["bots"][name] for r in evals]
-            win = [s["wins"]/s["games"] for s in scores]
-            ax[0].plot(x, win, label=name, color=c, marker=".", lw=1.5)
-            ci = np.asarray([wilson(v, s["games"]) for v, s in zip(win, scores)])
-            ax[0].fill_between(x, ci[:, 0], ci[:, 1], color=c, alpha=.12)
-        ax[0].legend(fontsize=8, loc="best")
-    ax[0].axhline(.5, ls="--", c="#768398", lw=1)
-    ax[0].set_ylim(-.03, 1.03)
-    ax[0].set_xlabel("更新轮次")
-    ax[0].grid(alpha=.66)
+def _historical_scores(ax, evals, champion):
+    data = []
+    latest = None
+    for r in evals:
+        history = {int(key): scores for key, scores in (r.get("historical") or {}).items() if scores}
+        score = ((r.get("by_champion") or {}).get(champion) or {}).get("hist_score", r.get("hist_score"))
+        if score is None and history:
+            score = sum(map(sum, history.values())) / sum(map(len, history.values()))
+        data.append({"update": r["update"], "hist_score": score})
+        if history:
+            opponent = max(history)
+            outcomes = history[opponent]
+            latest = opponent, outcomes.count(1.) / len(outcomes), len(outcomes)
+    series(ax, "EMA 对近期历史快照的平均得分率", data, (("hist_score", "平均得分"),), normalized=True)
+    ax.axhline(.5, ls="--", c=REFERENCE, lw=1)
+    if latest is not None:
+        opponent, wins, games = latest
+        ax.text(.98, .03, f"最近快照 · 第 {opponent:,} 轮 · 胜率 {wins:.1%}（{games} 局）",
+                ha="right", va="bottom", transform=ax.transAxes, fontsize=9,
+                bbox=dict(facecolor="#21252b", edgecolor="none", alpha=.9))
 
-    series(ax[1], "历史快照 Elo", evals, (("elo", "固定历史对手"),))
+
+def _render_evaluation(evals, folder, status, single_champ):
+    fig, ax = figure(2, 2, "固定种子评测与种群博弈", status, cell_w=6.2, cell_h=4.1)
+    ax[0].set_title("EMA 对脚本的胜率及 95% Wilson 区间", loc="left")
+    bot_names = dict.fromkeys(name for r in evals for name in (r.get("bots") or {}))
+    handles = []
+    for i, name in enumerate(bot_names):
+        samples = [(r["update"], bot["wins"] / bot["games"], bot["games"]) for r in evals
+                   if (bot := (r.get("bots") or {}).get(name)) and bot.get("games", 0) > 0 and "wins" in bot]
+        if samples:
+            x, wins, games = zip(*samples)
+            color = COLORS[i % len(COLORS)]
+            handles.append(_trend(ax[0], x, wins, name, color, ".1%"))
+            ci = np.asarray([wilson(v, g) for v, g in zip(wins, games)])
+            ax[0].fill_between(x, ci[:, 0], ci[:, 1], color=color, alpha=.12)
+    _legend(ax[0], handles)
+    ax[0].axhline(.5, ls="--", c=REFERENCE, lw=1)
+    ax[0].set_ylim(-.03, 1.03)
+    _update_axis(ax[0])
+
+    series(ax[1], "历史快照 Elo", evals, (("elo", "固定历史对手"),), fmt=".0f")
 
     pop_rows = [
         {"update": r["update"],
@@ -144,12 +257,14 @@ def _render_evaluation(evals, folder):
     else:
         _placeholder(ax[2], "种群纳什均衡可利用度", "等待 2 个以上历史评测节点")
 
-    latest_by_champ = next((r["by_champion"] for r in reversed(evals) if r.get("by_champion")), None)
-    if latest_by_champ:
-        entries = [(name, v["bot_score"], v["bot_games"])
-                   for name, v in latest_by_champ.items() if v.get("bot_score") is not None]
+    if single_champ:
+        _historical_scores(ax[3], evals, single_champ)
+    else:
+        latest_by_champ = next((r["by_champion"] for r in reversed(evals) if r.get("by_champion")), {})
+        entries = sorted(((name, v["bot_score"], v.get("bot_games", 0)) for name, v in latest_by_champ.items()
+                          if v.get("bot_score") is not None and math.isfinite(v["bot_score"])), key=lambda item: item[1])
+        title = "各英雄对脚本评测得分率（最新节点）"
         if entries:
-            entries.sort(key=lambda item: item[1])
             labels = [CHAMPION_ZH.get(name, name) for name, _, _ in entries]
             vals = [score for _, score, _ in entries]
             games = [g for _, _, g in entries]
@@ -160,59 +275,55 @@ def _render_evaluation(evals, folder):
             ax[3].set_xlim(0, 1.16)
             ax[3].set_yticks(y, labels)
             ax[3].set_xlabel("对脚本评测得分")
-            ax[3].set_title("各英雄对脚本评测胜率（最新节点）", loc="left")
+            ax[3].set_title(title, loc="left")
             ax[3].grid(axis="x", alpha=.66)
             for idx, (v, g) in enumerate(zip(vals, games)):
                 ax[3].text(min(1.02, v + .015), idx, f"{v:.0%} ({g})", va="center", fontsize=8, color="#d8dee9")
         else:
-            _placeholder(ax[3], "各英雄对脚本评测胜率（最新节点）", "暂无分英雄评测样本")
-    else:
-        _placeholder(ax[3], "各英雄对脚本评测胜率（最新节点）", "暂无分英雄评测数据")
+            _placeholder(ax[3], title, "暂无分英雄评测样本")
     save(fig, folder, "evaluation.png")
 
 
-def _render_tactics_legacy(train, folder):
-    fig, ax = figure(3, 3, "战术演化")
-    data = [r["tactics"] | {"update": r["update"]} for r in train if r["tactics"]["games"]]
-    metrics = (
-        ("终局原因", (("kill_rate", "击杀"), ("timeout_rate", "超时")), True),
-        ("平均局时（秒）", (("duration", "局时"),), False),
-        ("平均间距（码）", (("distance", "整局"), ("tail_distance", "末段 15 秒")), False),
-        ("Q 命中与甜点占施放比例", tuple((f"q{i}_{k}", f"Q{i} {label}") for i in (1, 2, 3)
-                                   for k, label in (("hit", "命中"), ("sweet", "甜点"))), True),
-        ("Q 联动次数（每局）", (("qe", "Q-E"), ("qflash", "Q-闪现")), False),
-        ("E 释放分布", (("e_early_share", "Q 早期"), ("e_late_share", "Q 后期"),
-                          ("e_defense_share", "防守"), ("e_other_share", "其他")), True),
-        ("W 命中与拉回比例", (("w_hit", "命中 / 施放"), ("w_pull", "拉回 / 命中")), True),
-        ("R 时机与血量占比", (("r_time", "开启时刻（秒）"),), False),
-        ("闪现分布", (("flash_offense_share", "进攻"), ("flash_defense_share", "防守")), True),
-    )
-    for sub, (title, keys, normalized) in zip(ax, metrics):
-        series(sub, title, data, keys, normalized=normalized)
-    second = ax[7].twinx()
-    xy = [(r["update"], r["r_hp"]) for r in data if r.get("r_hp") is not None]
-    if xy:
-        x, y = zip(*xy)
-        second.plot(x, y, color=COLORS[1], lw=1.5, marker=".", label="血量占比")
-        second.set_ylim(-.03, 1.03)
-        second.legend(loc="upper right", fontsize=8)
+def _tactic_rows(train):
+    return [r["tactics"] | {"update": r["update"]} for r in train if (r.get("tactics") or {}).get("games")]
+
+
+def _seat_activity(data, keys):
+    return [{"update": r["update"], **{key: r[key] / 2 for key, _ in keys if r.get(key) is not None}}
+            for r in data]
+
+
+def _render_tactics_single(train, folder, status):
+    fig, ax = figure(3, 4, "战术演化", status)
+    data = _tactic_rows(train)
+    series(ax[0], "终局原因", data, (("kill_rate", "击杀"), ("timeout_rate", "超时")), normalized=True)
+    series(ax[1], "平均局时（秒）", data, (("duration", "局时"),))
+    series(ax[2], "平均交战间距（码）", data, (("distance", "整局"), ("tail_distance", "末段 15 秒")))
+    series(ax[3], "Q 命中率", data, tuple((f"q{i}_hit", f"Q{i}") for i in (1, 2, 3)), normalized=True)
+    series(ax[4], "Q 甜点率", data, tuple((f"q{i}_sweet", f"Q{i}") for i in (1, 2, 3)), normalized=True)
+    series(ax[5], "Q 联动次数（每局）", data, (("qe", "Q-E"), ("qflash", "Q-闪现")))
+    activity = (("aa_hit", "普攻命中"), ("passive_hit", "被动触发"), ("q_cast", "Q 施放"))
+    series(ax[6], "场均攻击与 Q 施放（每席）", _seat_activity(data, activity), activity)
+    series(ax[7], "E 用途分布", data, (("e_early_share", "Q 早期"), ("e_late_share", "Q 后期"),
+                                      ("e_defense_share", "防守"), ("e_other_share", "其他")), normalized=True)
+    series(ax[8], "E / 闪现距离（五档归一化）", train,
+           (("e_dist_mean", "E"), ("flash_dist_mean", "闪现")), normalized=True)
+    ax[8].set_yticks(np.linspace(0., 1., NUM_DISTS))
+    series(ax[9], "W 命中与拉回率", data, (("w_hit", "命中 / 施放"), ("w_pull", "拉回 / 命中")), normalized=True)
+    series(ax[10], "R 时机与血量占比", data, (("r_time", "开启时刻（秒）"),),
+           right=(("r_hp", "血量占比"),), right_normalized=True)
+    series(ax[11], "闪现用途分布", data, (("flash_offense_share", "进攻"), ("flash_defense_share", "防守")),
+           normalized=True)
     save(fig, folder, "tactics.png")
 
 
-def _render_tactics_roster(train, folder):
-    fig, ax = figure(3, 3, "全局战术与多英雄策略演化")
-    tactic_rows = [r["tactics"] | {"update": r["update"]} for r in train if r.get("tactics", {}).get("games")]
-    activity_keys = ("aa_hit", "passive_hit", "q_cast", "w_cast", "r_cast")
-    seat_activity = [
-        {"update": r["update"], **{key: r[key]/2 for key in activity_keys if r.get(key) is not None}}
-        for r in tactic_rows
-    ]
+def _render_tactics_roster(train, folder, status):
+    fig, ax = figure(3, 3, "全局战术与多英雄策略演化", status)
+    tactic_rows = _tactic_rows(train)
     enriched = []
     for r in train:
         roster = r.get("roster") or {}
         champs = roster.get("champions") or {}
-        cmd_counts = roster.get("cmd_counts") or []
-        cmd_total = sum(cmd_counts)
         ents = [c["entropy_cmd"] for c in champs.values() if c.get("entropy_cmd") is not None]
         bces = [c["value_bce"] for c in champs.values() if c.get("value_bce") is not None]
         cross_wrs = [c["cross_wins"] / c["cross_games"] for c in champs.values() if c.get("cross_games", 0) > 0]
@@ -226,44 +337,33 @@ def _render_tactics_roster(train, folder):
                "wr_std": r.get("roster_wr_std"),
                "wr_min": min(cross_wrs) if cross_wrs else None,
                "wr_max": max(cross_wrs) if cross_wrs else None}
-        if cmd_total > 0:
-            row.update(
-                move_share=cmd_counts[1]/cmd_total, aa_share=cmd_counts[2]/cmd_total,
-                q_share=cmd_counts[3]/cmd_total, w_share=cmd_counts[4]/cmd_total,
-                e_share=cmd_counts[5]/cmd_total, r_share=cmd_counts[6]/cmd_total,
-                f_share=cmd_counts[7]/cmd_total,
-            )
         enriched.append(row)
 
     series(ax[0], "终局原因", tactic_rows, (("kill_rate", "击杀"), ("timeout_rate", "超时")), normalized=True)
     series(ax[1], "平均局时（秒）", tactic_rows, (("duration", "局时"),))
     series(ax[2], "平均交战间距（码）", tactic_rows, (("distance", "整局"), ("tail_distance", "末段 15 秒")))
-    series(ax[3], "全局动作指令占比", enriched,
-           (("move_share", "移动"), ("aa_share", "普攻"), ("q_share", "Q"),
-            ("w_share", "W"), ("e_share", "E"), ("r_share", "R"), ("f_share", "闪现")), normalized=True)
-    series(ax[4], "场均攻击与技能释放（每席每局）", seat_activity,
-           (("aa_hit", "普攻命中"), ("passive_hit", "被动触发"), ("q_cast", "Q 施放"),
-            ("w_cast", "W 施放"), ("r_cast", "R 施放")))
+    series(ax[3], "全局动作指令占比", _command_shares(train),
+           tuple((label, label) for _, label in COMMANDS), normalized=True)
+    activity = (("aa_hit", "普攻命中"), ("passive_hit", "被动触发"), ("q_cast", "Q 施放"),
+                ("w_cast", "W 施放"), ("r_cast", "R 施放"))
+    series(ax[4], "场均攻击与技能释放（每席每局）", _seat_activity(tactic_rows, activity), activity)
     series(ax[5], "跨英雄胜率分化（极差与标准差）", enriched,
            (("wr_max", "最高单英雄胜率"), ("wr_min", "最低单英雄胜率"), ("wr_std", "胜率标准差")), normalized=True)
     series(ax[6], "各英雄命令策略熵区间", enriched,
            (("entropy_mean", "全局均值"), ("ent_max", "最高英雄"), ("ent_min", "最低英雄")))
     series(ax[7], "各英雄价值预测 BCE 区间", enriched,
            (("bce_mean", "全局均值"), ("bce_max", "最高英雄"), ("bce_min", "最低英雄")))
-    series(ax[8], "R 时机与血量占比", tactic_rows, (("r_time", "开启时刻（秒）"),))
-    second = ax[8].twinx()
-    xy = [(r["update"], r["r_hp"]) for r in tactic_rows if r.get("r_hp") is not None]
-    if xy:
-        x, y = zip(*xy)
-        second.plot(x, y, color=COLORS[1], lw=1.5, marker=".", label="血量占比")
-        second.set_ylim(-.03, 1.03)
-        second.legend(loc="upper right", fontsize=8)
+    series(ax[8], "R 时机与血量占比", tactic_rows, (("r_time", "开启时刻（秒）"),),
+           right=(("r_hp", "血量占比"),), right_normalized=True)
     save(fig, folder, "tactics.png")
 
 
-def _render_roster(train, active_champs, folder):
+def _render_roster(train, active_champs, folder, status):
     roster_rows = [r for r in train if (r.get("roster") or {}).get("champions")]
     if not roster_rows:
+        fig, ax = figure(1, 1, "多英雄对战生态与英雄监控", status, cell_w=8, cell_h=4)
+        _placeholder(ax[0], "英雄阵容", "暂无阵容统计")
+        save(fig, folder, "roster.png")
         return
     window = roster_rows[-50:]
     latest = roster_rows[-1]["roster"]["champions"]
@@ -304,10 +404,8 @@ def _render_roster(train, active_champs, folder):
                 target["kill_games"] += stats["kill_games"]
             target["distance"] += stats.get("distance", 0.0)
 
-    fig, ax = plt.subplots(2, 2, figsize=(16, 12.5), layout="constrained")
-    ax = ax.ravel()
-    fig.suptitle(f"多英雄 13×13 对战生态与英雄监控（近 {len(window)} 轮窗口）",
-                 fontsize=19, color="#c8ccd4", fontweight="bold")
+    fig, ax = figure(2, 2, f"多英雄 {n}×{n} 对战生态与英雄监控（近 {len(window)} 轮）", status,
+                     cell_w=8, cell_h=6)
 
     # 1. 13x13 Matchup Win-Rate Matrix
     rates = np.divide(wins_mat, games_mat, out=np.full((n, n), np.nan), where=games_mat > 0)
@@ -324,7 +422,7 @@ def _render_roster(train, active_champs, folder):
     ax[0].set_xticks(range(n), zh_labels, rotation=38, ha="right", fontsize=8.5)
     ax[0].set_yticks(range(n), zh_labels, fontsize=8.5)
     ax[0].set_title("行英雄对列英雄对局胜率矩阵", loc="left")
-    fig.colorbar(img, ax=ax[0], fraction=.046, pad=.03, label="胜率")
+    ax[0].get_figure().colorbar(img, ax=ax[0], fraction=.046, pad=.03, label="胜率")
 
     # 2. Cross-Matchup Win Rate Ranking
     wr_rows = []
@@ -383,9 +481,57 @@ def _render_roster(train, active_champs, folder):
     ax_bce.set_ylabel("价值 BCE")
     h1, l1 = ax[3].get_legend_handles_labels()
     h2, l2 = ax_bce.get_legend_handles_labels()
-    ax[3].legend(h1 + h2, l1 + l2, loc="upper right", fontsize=8)
+    ax_bce.legend(h1 + h2, l1 + l2, loc="upper right", fontsize=8)
 
     save(fig, folder, "roster.png")
+
+
+def _render_dashboard(train, folder, config, status):
+    fig, ax = figure(3, 4, "训练诊断", status)
+    series(ax[0], "总损失与策略损失", train, (("loss", "总损失"),), right=(("policy_loss", "策略损失"),))
+    series(ax[1], "价值估计（BCE）", train, (("value_bce", "Actor"), ("priv_value_bce", "特权 Critic")))
+    series(ax[2], "辅助表征监督", train, (("aux_belief", "延迟信念"),), right=(("aux_hp", "血差预测"),))
+    high = config.get("kl_target_high", 0)
+    title = "锚定 KL 与目标区间" if high > 0 else "锚定 KL"
+    series(ax[3], title, train, (("anchor_kl", "实际 KL"),))
+    if high > 0:
+        ax[3].axhspan(config.get("kl_target_low", 0), high, color=COLORS[1], alpha=.16, zorder=0)
+    series(ax[4], "磁铁 KL（联合与分头）", train,
+           (("magnet_ema_kl", "联合"), ("magnet_cmd", "指令"), ("magnet_dir", "方向"), ("magnet_dist", "距离")))
+    if config.get("magnet_mode") != "uniform" and (warmup := config.get("magnet_warmup")) is not None:
+        ax[4].axvline(warmup, ls="--", c=REFERENCE, lw=1)
+        ax[4].annotate(f"启动 {warmup}", (warmup, .04), xycoords=ax[4].get_xaxis_transform(),
+                       xytext=(4, 0), textcoords="offset points", fontsize=8)
+    entropy_data = [r | {"cond_entropy_dir": None}
+                    if "cond_entropy_move_dir" in r or "cond_entropy_skill_dir" in r else r for r in train]
+    series(ax[5], "条件策略熵（虚线为均匀上限）", entropy_data,
+           (("entropy_cmd", f"指令 ln {NUM_CMDS}"), ("cond_entropy_move_dir", f"移动方向 ln {NUM_DIRS}"),
+            ("cond_entropy_skill_dir", f"技能方向 ln {NUM_DIRS}"), ("cond_entropy_dist", f"距离 ln {NUM_DISTS}"),
+            ("cond_entropy_dir", f"方向 ln {NUM_DIRS}")))
+    for color, size in ((COLORS[0], NUM_CMDS), (REFERENCE, NUM_DIRS), (COLORS[3], NUM_DISTS)):
+        ax[5].axhline(math.log(size), ls="--", c=color, alpha=.55, lw=1)
+    series(ax[6], "RIPO / PPO 裁剪率", train, (("clip_move", "空闲 / 移动"), ("clip_skill", "普攻 / 技能")),
+           fmt=".1%")
+    ax[6].yaxis.set_major_formatter(PercentFormatter(xmax=1.))
+    series(ax[7], "动作指令占比", _command_shares(train), tuple((label, label) for _, label in COMMANDS),
+           normalized=True)
+    series(ax[8], "自适应学习率", train, (("lr", "实际学习率"),), fmt=".2e", right=(("lr_scale", "下一轮倍率"),))
+    ax[8].ticklabel_format(axis="y", style="sci", scilimits=(0, 0), useMathText=True)
+    series(ax[9], "梯度范数", train, (("grad_norm", "裁剪前"),))
+    if (clip := config.get("grad_clip")) is not None:
+        ax[9].axhline(clip, ls="--", c=REFERENCE, lw=1)
+        ax[9].annotate(f"裁剪阈值 {clip:g}", (.03, clip), xycoords=ax[9].get_yaxis_transform(),
+                       xytext=(0, 3), textcoords="offset points", fontsize=8)
+    series(ax[10], "PFSP 对手池平滑胜率", train, (("pfsp_min_wr", "最低"), ("pfsp_mean_wr", "平均")),
+           normalized=True)
+    ax[10].axhline(.5, ls="--", c=REFERENCE, lw=1)
+    system = [{"update": r["update"], "sample_s": r.get("sample_s"), "train_s": r.get("train_s"),
+               "vram_gib": peak / 1024 if (peak := r.get("cuda_peak_allocated_mib")) is not None else None}
+              for r in train]
+    second = series(ax[11], "系统吞吐与峰值显存", system, (("sample_s", "采样步 / 秒"), ("train_s", "训练步 / 秒")),
+                    right=(("vram_gib", "显存 GiB"),))
+    second.set_ylabel("GiB")
+    save(fig, folder, "dashboard.png")
 
 
 def render(run):
@@ -393,31 +539,15 @@ def render(run):
     train = rows(run/"logs"/"metrics.jsonl")
     evals = rows(run/"logs"/"evaluation.jsonl")
     folder = run/"plots"
-    fig, ax = figure(3, 4, "训练诊断")
-    columns = (
-        ("损失", (("loss", "总损失"), ("policy_loss", "策略"), ("value_bce", "价值 BCE"), ("aux_hp", "血量辅助"), ("aux_belief", "信念辅助"), ("priv_value_bce", "特权价值 BCE"))),
-        ("锚定 KL", (("anchor_kl", "实际 KL"),)),
-        ("磁铁 KL", (("magnet_cmd", "指令"), ("magnet_dir", "方向"), ("magnet_dist", "距离"))),
-        ("RIPO / PPO 概率比裁剪率", (("clip_move", "空闲 / 移动"), ("clip_skill", "普攻 / 技能"))),
-        ("条件策略熵", (("entropy_cmd", "指令"), ("entropy_dir", "方向"), ("entropy_dist", "距离"))),
-        ("吞吐量（步 / 秒）", (("sample_s", "采样环境步"), ("train_s", "训练席位步"))),
-        ("学习率", (("lr", "AdamW"),)),
-        ("阻尼系数", (("beta", "锚定"), ("alpha_cmd", "指令"), ("alpha_dir", "方向"), ("alpha_dist", "距离"))),
-        ("梯度与优势过滤", (("grad_norm", "梯度范数"), ("filter_retained", "保留比例"))),
-        ("EMAgnet", (("magnet_ema_kl", "联合 KL"),)),
-        ("特权 Critic", (("priv_value_bce", "即时观测 BCE"),)),
-        ("PFSP 对手池", (("pfsp_min_wr", "最低平滑胜率"),)),
-    )
-    for sub, (title, keys) in zip(ax, columns):
-        series(sub, title, train, keys, normalized=keys[0][0] == "pfsp_min_wr")
-    save(fig, folder, "dashboard.png")
-
-    _render_evaluation(evals, folder)
-
-    active_champs = _run_champions(run, train)
+    meta = _run_meta(run)
+    config = meta.get("config") or {}
+    status = _run_status(config, train, evals)
+    active_champs = _run_champions(meta, train)
     is_multi = len(active_champs) > 1 or any(len((r.get("roster") or {}).get("champions", {})) > 1 for r in train[-3:])
+    _render_dashboard(train, folder, config, status)
+    _render_evaluation(evals, folder, status, None if is_multi else active_champs[0])
     if is_multi:
-        _render_tactics_roster(train, folder)
-        _render_roster(train, active_champs, folder)
+        _render_tactics_roster(train, folder, status)
+        _render_roster(train, active_champs, folder, status)
     else:
-        _render_tactics_legacy(train, folder)
+        _render_tactics_single(train, folder, status)
