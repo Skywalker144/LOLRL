@@ -35,7 +35,7 @@ tmux new-session -d -s lolrl-all-13 -c /home/sky/RL/LOLRL ./scripts/run.sh
 tmux attach -t lolrl-all-13
 ```
 
-`run.sh` 默认对 13 英雄池做无限 CUDA 自对弈，输出至 `runs/all-champions-v4`。按 `Ctrl+C` 后等待本轮结束，脚本会保存训练状态、最新策略和图表。再次执行同一条 `run.sh` 命令时，自动续训使用已保存的配方、参数表、种子和评测设置。
+`run.sh` 默认对 13 英雄池做无限 CUDA 自对弈，输出至 `runs/all-champions-v5`。按 `Ctrl+C` 后等待本轮结束，脚本会保存训练状态、最新策略和图表。再次执行同一条 `run.sh` 命令时，自动续训使用已保存的配方、参数表、种子和评测设置。
 
 ```bash
 ./scripts/train.sh --out runs/aatrox-default --device cuda --envs 512 --updates 1500 --champions aatrox
@@ -45,9 +45,9 @@ tmux attach -t lolrl-all-13
 
 `--updates` 是累计目标，`--hours` 是累计运行时长上限。CUDA 默认开启 BF16，`--compile` 开启 PyTorch 编译。`--champions aatrox,darius` 在每局随机交换两名斗士的席位。用 `--set key=value` 覆盖训练配方，用 `--spec`、`--radius`、`--delay-ms`、`--limit` 和 `--decision-ticks` 配置规则。续训沿用相同出战规则、训练配方和评测种子。 [Recipe 源码](ataraxos/learning.py)
 
-默认配方启用分头 RIPO、前向 EMAgnet、特权 Critic 和 PFSP。`./scripts/run_1v1.sh` 使用同一架构训练剑魔镜像，输出至 `runs/aatrox-1v1-v4`。Actor 通过实体注意力、对位 FiLM 和两层残差 LSTM 编码延迟观测，再依次选择命令、方向和距离。Critic 同时读取即时观测和 Actor 的可见性、延迟与动作上下文。均匀磁铁模式保持原退火日程，EMAgnet 使用独立于部署 EMA 的慢速参数平均。快照与评测每 50 轮，图和检查点每 25 轮，回放每 75 轮。向训练 Python 进程发送 `SIGTERM` 会在当前更新结束后保存。
+默认配方启用分头 RIPO、滑动窗口反向 KL（`window_rev`）、特权 Critic 和 PFSP。前 50 轮对均匀分布做退火正则化，随后每 50 轮捕获一次 EMA 策略，最多保留 3 个快照作为磁铁。`./scripts/run_1v1.sh` 使用同一架构训练剑魔镜像，输出至 `runs/aatrox-1v1-v5`。Actor 通过实体注意力、对位 FiLM 和两层残差 LSTM 编码延迟观测，再依次选择命令、方向和距离。各命令的方向使用独立的投影权重。Critic 同时读取即时观测和 Actor 的可见性、延迟与动作上下文。剑魔镜像的对手快照与评测每 50 轮，图和检查点每 25 轮，回放每 75 轮。向训练 Python 进程发送 `SIGTERM` 会在当前更新结束后保存。
 
-`training.pt` 保存优化器、部署 EMA、磁铁、Critic、近期和归档对手、PFSP 统计、裁判状态、压缩观测前缀、LSTM 的 `h/c` 及 RNG。`snapshots/` 保存可部署的 EMA。训练、Web 和锦标赛统一读取 v4 权重。`logs/` 记录逐轮训练与固定开局双向换边评测，`plots/` 和 `replays/` 定期更新。胜率图用实际获胜局数计算 Wilson 区间，得分率将平局记为 0.5。
+`training.pt` 保存优化器、部署 EMA、磁铁、Critic、近期和归档对手、PFSP 统计、裁判状态、压缩观测前缀、LSTM 的 `h/c` 及 RNG。`snapshots/` 保存可部署的 EMA。训练、Web 和锦标赛需要 v5 权重。`logs/` 记录逐轮训练与固定开局双向换边评测，`plots/` 和 `replays/` 定期更新。胜率图用实际获胜局数计算 Wilson 区间，得分率将平局记为 0.5。
 
 ## 配方对照与锦标赛
 
