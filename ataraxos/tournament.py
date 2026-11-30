@@ -11,12 +11,13 @@ from scipy.optimize import minimize
 from scipy.special import expit
 import torch
 
-from .arena import Batch, CHAMPIONS, load_champion, parse_champions, spec_champions
+from .arena import (Batch, CHAMPIONS, entity_limit, load_champion, parse_champions, select_obs,
+                    spec_champions, trim_entities)
 from .artifacts import write_json
 from .bots import BOTS, actions
 from .evaluation import amp, load_model
 from .monitoring import save, style, plt
-from .policy import Factorized
+from .policy import tensor_obs
 from .population import solve
 
 
@@ -100,7 +101,7 @@ def play_leg(entrants, spec, seeds, *, device, threads, temperature, salt):
     batch = Batch(spec, **args) if isinstance(spec, dict) else Batch(spec, swap=False, **args)
     batch.seeds(seeds.tolist())
     arena = (spec if isinstance(spec, dict) else spec[0])["arena"]
-    factor = Factorized(device)
+    entity_count = entity_limit(spec)
     generators = [torch.Generator(device=device).manual_seed(int(salt[key])) for key, _ in entrants]
     hidden = [e.model.initial(len(seeds), device) if e.model is not None else None for _, e in entrants]
     orders = np.zeros((len(seeds), 2, 3), dtype=np.int32)
@@ -108,16 +109,15 @@ def play_leg(entrants, spec, seeds, *, device, threads, temperature, salt):
     scores = np.empty(len(seeds), dtype=np.float32)
     turn = 0
     while not completed.all():
-        obs, masks = batch.observe()
+        obs = trim_entities(batch.observe(), entity_count)
         for seat, (_, e) in enumerate(entrants):
             if e.bot is not None:
-                orders[:, seat] = actions(e.bot, obs[:, seat], masks[:, seat], seeds, turn, arena["radius"])
+                orders[:, seat] = actions(e.bot, select_obs(obs, (slice(None), seat)), seeds, turn, arena["radius"])
                 continue
-            o = torch.as_tensor(obs[:, seat], device=device)
-            legal = torch.as_tensor(masks[:, seat], device=device)
+            o = tensor_obs(select_obs(obs, (None, slice(None), seat)), device)
             with amp(device, e.bf16):
-                logits, _, _, hidden[seat] = e.model(o[None], hidden[seat])
-                orders[:, seat] = factor.sample(logits[0], legal, generators[seat], temperature).cpu().numpy()
+                action, _, _, hidden[seat] = e.model.act(o, hidden[seat], generators[seat], temperature)
+                orders[:, seat] = action[0].cpu().numpy()
         orders[completed] = 0
         done, outcomes, _ = batch.advance(orders)
         fresh = done & ~completed

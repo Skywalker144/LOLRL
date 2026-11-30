@@ -11,6 +11,8 @@ namespace arena {
 constexpr double tau = 6.283185307179586;
 constexpr double eps = 1e-8;
 enum Cmd { NOOP, MOVE, ATTACK, Q, W, E, R, FLASH, STOP, CHASE, ATTACK_MOVE };
+constexpr int num_cmds = FLASH+1, num_dirs = 32, num_dists = 5, max_entities = 24;
+constexpr int aatrox_entity_limit = 4; // One W projectile and one W tether per seat.
 enum class ChampionId { Aatrox, Darius, Renekton, Camille, Ahri, Jayce, Akali, Hwei, Syndra, Irelia, Ekko, Talon, Zed };
 constexpr std::array champion_names{"aatrox", "darius", "renekton", "camille", "ahri", "jayce", "akali", "hwei", "syndra",
     "irelia", "ekko", "talon", "zed"};
@@ -41,6 +43,7 @@ struct Vec {
 };
 inline Vec bearing(double radians) { return {std::cos(radians), std::sin(radians)}; }
 inline double mit(double resist) { return resist >= 0 ? 100/(100+resist) : 2 - 100/(100-resist); }
+enum MageSpell { QSlot = 0, WSlot, ESlot, RSlot, QQSlot = 7, QWSlot, QESlot, WQSlot, WWSlot, WESlot, EQSlot, EWSlot, EESlot };
 struct Ability {
     double cooldown = 1, cast = 0, cost = 0, range = 0, radius = 0, speed = 0;
     double damage = 0, ad = 0, duration = 0, inner = 0, fraction = 0, angle = 0;
@@ -67,9 +70,9 @@ struct Config {
     bool q_circle_all;
     double w_cast, w_cd, w_damage, w_ad, w_slow, w_range, w_width, w_speed, w_tether;
     double w_back, w_front, w_near, w_far, w_pull, w_lock;
-    double e_cd, e_heal, e_min, e_max, e_short, e_long, e_speed;
+    double e_cd, e_heal, e_min, e_max, e_speed;
     double r_cast, r_duration, r_cd, r_speed, r_decay, r_interval, r_ad, r_heal, r_size;
-    double f_cd, f_short, f_long, f_max;
+    double f_cd, f_max;
     double dt() const { return 1/hz; }
     int tail_ticks() const { return std::max(1, int(std::ceil(std::min(tail_seconds, limit)*hz))); }
 };
@@ -121,7 +124,7 @@ enum class ObjectKind { None, AkaliRing, AkaliSmoke, IreliaBlade, IreliaWall, Ta
 constexpr std::array object_names13{"", "akali_ring", "akali_smoke", "irelia_blade", "irelia_wall", "talon_blades", "zed_shadow_w",
     "zed_shadow_r", "hwei_signature", "hwei_qw", "hwei_qe", "hwei_wq", "hwei_ww", "hwei_ew", "hwei_r",
     "syndra_sphere", "ekko_w", "ekko_q", "ekko_echo", "hwei_ee"};
-constexpr int world_slots = 8, observed_objects = 4, rewind_ticks = 120;
+constexpr int world_slots = 8, rewind_ticks = 120;
 struct WorldObject {
     ObjectKind kind = ObjectKind::None;
     Vec pos{}, dir{}, to{};
@@ -168,7 +171,7 @@ struct Fighter {
     double trail_end = 0, impact_end = 0;
     Vec impact_pos{}, impact_dir{};
     int cast = NOOP, q_stage = 0, impact_stage = 0, trail_cmd = NOOP;
-    int motion = NOOP, last_cmd = NOOP, last_dir = 0, last_dist = 0;
+    int motion = NOOP, last_cmd = NOOP, last_dir = -1, last_dist = -1;
     bool aa_empowered = false, flash_used = false, dash = false, pull = false;
     double resource = 0, shield_phys = 0, shield_magic = 0, shield_all = 0, shield_end = 0;
     double stun = 0, charm = 0, knockback = 0, untargetable = 0, pull_speed = 0;
@@ -206,39 +209,58 @@ struct Clock {
 using Stats = std::array<double,METRICS>;
 using SeatStats = std::array<std::array<double,SEAT_KILL>,2>;
 
-constexpr std::array<const char*,9> globals = {
+constexpr std::array global_fields{
     "distance", "bearing_sin", "bearing_cos", "center_x", "center_y", "boundary", "time_left",
-    "enemy_age", "seat_own_attack_range"
+    "enemy_age", "own_attack_range", "enemy_attack_range", "move_dx", "move_dy", "move_x", "move_y",
+    "aa_locked_passive", "last_dx", "last_dy", "last_dist"
 };
-constexpr std::array<const char*,34> player_names = {
-    "hp", "vx", "vy", "face_x", "face_y", "cast", "cast_left", "cast_progress", "aim_x", "aim_y",
-    "aa_cd", "aa_windup", "q_cd", "q_stage", "q_window", "q_recast", "w_cd", "e_cd", "r_cd",
-    "flash_cd", "passive_cd", "r_left", "r_ms", "cc", "slow", "pull", "dash", "flash_used",
-    "dash_x", "dash_y", "pull_x", "pull_y", "attack_intent", "speed"
+constexpr std::array global_categories{"last_cmd"};
+constexpr std::array fighter_fields{
+    "hp", "vx", "vy", "face_x", "face_y", "cast_left", "cast_progress", "aim_x", "aim_y",
+    "aa_cd", "aa_windup", "q_cd", "q_window", "q_recast", "w_cd", "e_cd", "r_cd", "flash_cd",
+    "passive_cd", "r_left", "r_ms", "cc", "slow", "stun", "charm", "knockback", "fear", "root",
+    "channel", "untargetable", "pull", "dash", "stealth", "flash_used", "dash_x", "dash_y",
+    "pull_x", "pull_y", "speed", "resource", "empowered_fury", "shield_phys", "shield_magic",
+    "shield_all", "alt_q_cd", "alt_w_cd", "alt_e_cd", "stacks", "buff_left", "q2_ready",
+    "wall_hang", "cage", "r_charges", "w_charges", "e_recast", "mark_left", "mark_damage",
+    "ekko_4s_x", "ekko_4s_y", "ekko_4s_heal", "slow_amount", "aa_boost_left", "shield_left",
+    "stacks_left", "speed_left", "aura_left", "r_recast", "r_next", "reveal_left", "dash_left",
+    "aa_self_lock", "pull_lock", "shred_left", "shred_armor", "shred_mr"
 };
-constexpr std::array<const char*,11> object_names = {
-    "missile", "missile_x", "missile_y", "missile_dx", "missile_dy", "missile_left",
-    "tether", "tether_x", "tether_y", "tether_dx", "tether_dy"
+constexpr std::array fighter_categories{
+    "champion_id", "resource_type", "cast_cmd", "q_stage", "form", "hwei_book", "mark_kind", "visible"
 };
-constexpr std::array extra_player_names{
-    "champion_aatrox", "champion_darius", "champion_renekton", "champion_camille", "champion_ahri", "champion_jayce",
-    "resource", "resource_mana", "resource_fury", "empowered_fury", "shield_phys", "shield_magic", "shield_all",
-    "form", "alt_q_cd", "alt_w_cd", "alt_e_cd", "stacks", "buff_left", "q2_ready", "wall_hang", "untargetable",
-    "cage", "r_charges", "charm", "w_charges", "gate", "gate_x", "gate_y", "gate_dx", "gate_dy", "stun",
-    "knockback", "e_recast"
+constexpr std::array entity_fields{
+    "rel_x", "rel_y", "dir_x", "dir_y", "to_x", "to_y", "radius", "inner_radius", "angle",
+    "time_left", "activate_left", "range_or_dist_left", "stage_norm", "returning", "accelerated"
 };
-constexpr std::array projectile_fields{"kind", "x", "y", "dx", "dy", "left", "radius", "returning", "accelerated"};
-constexpr std::array zone_fields{"kind", "x", "y", "dx", "dy", "left", "radius", "inner", "angle", "to_x", "to_y"};
-constexpr int legacy_obs_size = globals.size() + 2*player_names.size() + 2*(object_names.size()+1) + 16;
-constexpr int roster6_obs_size = legacy_obs_size + 2*(extra_player_names.size()
-    + projectile_slots*projectile_fields.size() + zone_slots*zone_fields.size());
-constexpr std::array roster13_player_fields{"champion_akali", "champion_hwei", "champion_syndra", "champion_irelia", "champion_ekko",
-    "champion_talon", "champion_zed", "resource_energy", "visible", "stealth", "hwei_book", "mark_kind", "mark_left",
-    "mark_damage", "fear", "root", "channel", "ekko_4s_x", "ekko_4s_y", "ekko_4s_heal"};
-constexpr std::array world_object_fields{"kind", "x", "y", "dx", "dy", "to_x", "to_y", "radius", "left", "activate", "stage"};
-constexpr int obs_size = roster6_obs_size + 2*(roster13_player_fields.size()+observed_objects*world_object_fields.size());
-using Obs = std::array<float,obs_size>;
-using Mask = std::array<bool,8>;
+constexpr std::array entity_categories{"family_id", "kind_id", "owner"};
+constexpr std::array privileged_fields{
+    "enemy_age", "enemy_visible_to_actor", "enemy_pos_residual_x", "enemy_pos_residual_y",
+    "last_dx", "last_dy", "last_dist"
+};
+constexpr std::array belief_fields{"enemy_pos_residual_x", "enemy_pos_residual_y", "enemy_true_vx", "enemy_true_vy"};
+enum EntityFamily { NoEntity, ProjectileEntity, ZoneEntity, WorldEntity };
+constexpr int zone_offset = missile_names.size()-1;
+constexpr int world_offset = zone_offset+zone_names.size()-1;
+constexpr int num_entity_kinds = world_offset+object_names13.size();
+static_assert(num_entity_kinds <= 256);
+using Mask = std::array<bool,num_cmds>;
+struct Observation {
+    float* global_feat;
+    std::uint8_t* global_cats;
+    float* fighter_feat;
+    std::uint8_t* fighter_cats;
+    float* entity_feat;
+    std::uint8_t* entity_cats;
+    bool* entity_mask;
+    bool* legal_cmd;
+    bool* uses_dir;
+    bool* uses_dist;
+    float* privileged_feat;
+    float* belief_target;
+    std::uint8_t* belief_cast;
+};
 
 class Game {
 public:
@@ -252,7 +274,7 @@ public:
     void continue_ticks(int ticks);
     Action action(int seat, int cmd, int direction, int distance, bool mirror) const;
     Action point(int cmd, Vec target, int seat) const;
-    void observe(int seat, bool mirror, float* out, bool* mask, bool privileged = false) const;
+    void observe(int seat, bool mirror, Observation out) const;
     double now() const { return clock.tick / c.hz; }
     double history_now() const { return std::max(0, clock.tick-c.delay_ticks)/c.hz; }
     double ad(int seat, const Fighter& p, double t) const;
@@ -275,7 +297,6 @@ public:
     Clock clock{};
     Stats stats{};
     SeatStats seat_stats{};
-    bool seat_stats_complete = true;
     std::vector<Frame> history;
     std::vector<double> distances;
     std::array<std::array<TrailPoint,rewind_ticks+1>,2> recent_trail{};
@@ -289,6 +310,9 @@ private:
     double random();
     Vec clamp(int seat, Vec pos) const;
     Vec known_position(int seat, const Fighter& historical, double time) const;
+    struct Parameters { bool direction; std::array<double,num_dists> distances{}; };
+    Parameters parameters(int seat, int cmd, double time) const;
+    Vec delayed_axis(int seat) const;
     void mask(int seat, const Fighter& other, bool* out, double enemy_time) const;
     void cast(int i, const Action& a, double t, const Mask& legal);
     void tick();

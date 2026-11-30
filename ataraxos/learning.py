@@ -6,8 +6,8 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from .arena import Cmd
-from .policy import divergence, logs, uniform_divergence
+from .arena import Cmd, NUM_CMDS
+from .policy import chosen, divergence, logs, logp, logp_heads, uniform_divergence
 
 
 @dataclass
@@ -15,7 +15,8 @@ class Recipe:
     envs: int = 512
     threads: int = 12
     width: int = 256
-    layers: int = 1
+    layers: int = 2
+    entity_dim: int = 128
     chunk: int = 64
     chunks: int = 2
     minibatch: int = 128
@@ -62,7 +63,7 @@ class Recipe:
     def validate(self):
         if min(self.envs, self.threads, self.width, self.chunk, self.chunks, self.minibatch, self.anneal,
                self.snapshot_every, self.pool_size, self.critic_width, self.archive_every) < 1 \
-                or self.layers not in (1, 2) or self.archive_size < 0:
+                or self.layers not in (1, 2, 3) or self.entity_dim < 4 or self.entity_dim % 4 or self.archive_size < 0:
             raise ValueError("Invalid training dimensions")
         if not (0 <= self.adv_lambda <= 1 and 0 <= self.value_lambda <= 1
                 and 0 <= self.filter_quantile < 1 and 0 <= self.ema < 1
@@ -137,10 +138,10 @@ def masked_mean(values, mask):
     return (values * mask).sum() / mask.sum().clamp_min(1)
 
 
-def clipped_surrogate(dist, old, action, advantage, policy, cfg):
+def clipped_surrogate(dist, old, action, advantage, obs, cfg):
     if cfg.algo == "ripo_factored":
-        log_new, active = policy.logp_heads(dist, action)
-        log_old, _ = policy.logp_heads(old, action)
+        log_new, active = logp_heads(dist, action, obs)
+        log_old, _ = logp_heads(old, action, obs)
         ratio = (log_new - log_old).clamp(-20., 20.).exp()
         epsilon = (2 * cfg.delta * (-log_old).clamp_max(40.).exp()).sqrt().clamp_max(cfg.epsilon_max)
         clipped = ratio.clamp(1 - epsilon, 1 + epsilon)
@@ -148,7 +149,7 @@ def clipped_surrogate(dist, old, action, advantage, policy, cfg):
         per_action = (surplus * active).sum(-1)
         return per_action, (((ratio - 1).abs() > epsilon) & active).any(-1).float()
 
-    log_new, log_old = policy.logp(dist, action), policy.logp(old, action)
+    log_new, log_old = logp(dist, action, obs), logp(old, action, obs)
     ratio = (log_new - log_old).clamp(-20., 20.).exp()
     epsilon = (cfg.delta * (-log_old).clamp_max(40.).exp()).sqrt().clamp_max(cfg.epsilon_max)
     if cfg.algo == "ppo":
@@ -157,31 +158,39 @@ def clipped_surrogate(dist, old, action, advantage, policy, cfg):
     return torch.minimum(advantage * ratio, advantage * clipped), ((ratio - 1).abs() > epsilon).float()
 
 
-def objective(new_logits, value, aux, old_logits, action, legal, advantage, target,
-              aux_target, aux_valid, active, selected, policy, cfg, alphas, mag_logits=None):
+def objective(new_logits, value, aux, old_logits, action, obs, advantage, target,
+              aux_target, aux_valid, belief, belief_cast, active, selected, cfg, alphas, mag_logits=None):
+    legal = obs["legal_cmd"]
     dist, old = logs(new_logits, legal), logs(old_logits, legal)
-    surplus, clipped_mask = clipped_surrogate(dist, old, action, advantage, policy, cfg)
+    surplus, clipped_mask = clipped_surrogate(dist, old, action, advantage, obs, cfg)
     policy_loss = -masked_mean(surplus, selected)
     bce = masked_mean(F.binary_cross_entropy_with_logits(value, target, reduction="none"), active)
-    aux_loss = value.new_zeros(())
+    aux_hp = aux_belief = value.new_zeros(())
     if aux is not None:
-        short = masked_mean((aux[..., 0] - aux_target[..., 0]).square(), active)
-        final = masked_mean((aux[..., 1] - aux_target[..., 1]).square(), active & aux_valid)
-        aux_loss = (short + final) / 2
+        short = masked_mean((aux.hp[..., 0] - aux_target[..., 0]).square(), active)
+        final = masked_mean((aux.hp[..., 1] - aux_target[..., 1]).square(), active & aux_valid)
+        aux_hp = (short + final) / 2
+        position = F.smooth_l1_loss(aux.position, belief[..., :2], reduction="none").mean(-1)
+        velocity = F.smooth_l1_loss(aux.velocity, belief[..., 2:], reduction="none").mean(-1)
+        cast = F.cross_entropy(aux.cast.reshape(-1, NUM_CMDS), belief_cast.long().reshape(-1),
+                               reduction="none").reshape_as(value)
+        aux_belief = masked_mean(position + velocity + cast, active)
     magnet = None if mag_logits is None else logs(mag_logits, legal)
-    kl, magnets, entropies = divergence(dist, old, legal, magnet, cfg.magnet_mode)
+    kl, magnets, entropies = divergence(dist, old, obs, action, magnet, cfg.magnet_mode)
     kl = masked_mean(kl, active)
     magnets = tuple(masked_mean(m, active) for m in magnets)
     entropy = tuple(masked_mean(e, active) for e in entropies)
-    loss = policy_loss + cfg.value_weight * bce + cfg.auxiliary_weight * aux_loss + cfg.beta * kl \
+    loss = policy_loss + cfg.value_weight * bce + cfg.auxiliary_weight * (aux_hp + aux_belief) + cfg.beta * kl \
         + sum(a * k for a, k in zip(alphas, magnets))
     ema_kl = value.new_zeros(())
     if cfg.magnet_mode != "uniform":
         ema_kl = sum(magnets)
-        loss = loss + cfg.entropy_floor * masked_mean(sum(uniform_divergence(dist[0], legal, entropies)), active)
+        distance_active = chosen(obs["uses_dist"], action[..., 0].long())
+        floor = uniform_divergence(dist.cmd, obs, entropies, distance_active)
+        loss = loss + cfg.entropy_floor * masked_mean(sum(floor), active)
     movement = action[..., 0] <= Cmd.MOVE
-    metrics = dict(loss=loss, policy_loss=policy_loss, value_bce=bce, aux_loss=aux_loss, anchor_kl=kl,
-                   clip_move=masked_mean(clipped_mask, active & movement),
+    metrics = dict(loss=loss, policy_loss=policy_loss, value_bce=bce, aux_hp=aux_hp, aux_belief=aux_belief,
+                   anchor_kl=kl, clip_move=masked_mean(clipped_mask, active & movement),
                    clip_skill=masked_mean(clipped_mask, active & ~movement), magnet_ema_kl=ema_kl,
                    filter_retained=selected.sum()/active.sum().clamp_min(1))
     for name, k, ent in zip(("cmd", "dir", "dist"), magnets, entropy):

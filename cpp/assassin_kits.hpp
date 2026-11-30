@@ -74,7 +74,7 @@ void Game::cast_assassin(int i, const Action& a, double t) {
     const auto& kit = config(i);
     const auto& spell = kit.abilities[a.cmd-Q];
     auto start = [&](double cast, int variant = 1) {
-        if (a.cmd != W || kit.champion != ChampionId::Talon) p.face = a.dir;
+        if (a.dir_index >= 0 && (a.cmd != W || kit.champion != ChampionId::Talon)) p.face = a.dir;
         p.motion = NOOP;
         p.cast = a.cmd;
         p.cast_start = t;
@@ -100,6 +100,7 @@ void Game::cast_assassin(int i, const Action& a, double t) {
             : spell.move_speed > 0 && tracking ? spell.move_speed : spell.speed;
         Vec goal = enemy.pos-direction*separation;
         start(tracking ? 0. : (goal-p.pos).norm()/dash_speed,variant);
+        p.face = p.cast_dir = direction;
         apply_dash(i,goal,dash_speed,tracking ? TargetedDash : OrdinaryDash,t);
     };
     switch (kit.champion) {
@@ -108,7 +109,8 @@ void Game::cast_assassin(int i, const Action& a, double t) {
         if (a.cmd == W) {
             spend();
             p.resource = std::min(kit.resource_max,p.resource+spell.damage);
-            Vec center = clamp(i,p.pos+a.dir*std::min(a.distance,spell.range));
+            double distance = a.point ? std::min(a.distance,spell.range) : a.distance;
+            Vec center = clamp(i,p.pos+a.dir*distance);
             // Use a filled circle for the spreading smoke in the arena.
             place(i,{ObjectKind::AkaliSmoke,center,a.dir,{},spell.radius,0,t+spell.duration});
             assassin_speed(p,t,spell.fraction,2,true);
@@ -128,7 +130,7 @@ void Game::cast_assassin(int i, const Action& a, double t) {
         } else {
             spend();
             start(spell.cast);
-            if (a.cmd == R) p.cast_dir = (enemy.pos-p.pos).unit();
+            if (a.cmd == R) p.face = p.cast_dir = (enemy.pos-p.pos).unit();
         }
         return;
     case ChampionId::Irelia:
@@ -210,6 +212,10 @@ void Game::cast_assassin(int i, const Action& a, double t) {
                 t+flight,0,0,spell.speed});
         } else {
             start(spell.cast);
+            if (a.cmd == Q && !a.point) {
+                Vec known = known_position(1-i,delayed().p[1-i],history_now());
+                p.cast_target = p.pos+a.dir*std::min((known-p.pos).norm(),spell.range);
+            }
             if (a.cmd == R) {
                 p.untargetable = p.cast_end;
                 p.dash = false;

@@ -54,11 +54,11 @@ Config read_config(const py::dict& d) {
     N(windup,s,"windup"); N(speed,s,"speed"); N(aa_range,s,"attack_range"); N(body,s,"radius");
     N(pathing,s,"pathing_radius"); N(aa_leash,s,"attack_leash");
     c.select = s.contains("select_radius") ? number(s,"select_radius") : c.body;
-    N(f_cd,f,"cooldown"); N(f_short,f,"short"); N(f_long,f,"long"); N(f_max,f,"max");
+    N(f_cd,f,"cooldown"); N(f_max,f,"max");
     if (c.body <= 0 || c.select <= 0 || c.radius <= c.body || c.spawn_min < 0 || c.spawn_max < c.spawn_min
         || c.spawn_max > 2*(c.radius-c.body) || c.hz <= 0 || c.hz > 1000 || c.limit <= 0
         || c.limit*c.hz > 1e7 || c.tail_seconds <= 0 || c.decision_ticks < 1 || c.delay_ticks < 0
-        || c.delay_ticks > 10000 || c.hp <= 0 || c.as <= 0 || c.as_ratio <= 0 || c.speed <= 0 || c.f_cd <= 0)
+        || c.delay_ticks > 10000 || c.hp <= 0 || c.as <= 0 || c.as_ratio <= 0 || c.speed <= 0 || c.f_cd <= 0 || c.f_max <= 0)
         throw std::invalid_argument("invalid arena parameter range");
     if (c.champion != ChampionId::Aatrox) {
         auto resources = section("resource");
@@ -153,7 +153,6 @@ Config read_config(const py::dict& d) {
         c.q_window = 3.5; c.q_recast = 1.5;
         c.w_range = std::max(1.,c.abilities[1].range); c.w_tether = 1;
         c.r_duration = std::max(1.,c.abilities[3].duration);
-        c.e_short = c.abilities[2].range/2; c.e_long = c.abilities[2].range;
         if (c.p_cd <= 0 || c.r_size < 1 || c.armor_penetration < 0 || c.armor_penetration > 1 || c.p_heal < 0 ||
             c.p_ad < 0 || c.p_fraction < 0 || c.p_duration < 0 || c.p_mana < 0 || c.p_speed < 0)
             throw std::invalid_argument("invalid passive or ultimate parameters");
@@ -178,7 +177,7 @@ Config read_config(const py::dict& d) {
     N(w_far,w,w.contains("tether_far_half_width") ? "tether_far_half_width" : "tether_half_width");
     N(w_pull,w,"pull_speed"); N(w_lock,w,"pull_lock_min");
     RANK(e_cd,e,"cooldowns"); N(e_heal,e,"heal"); N(e_min,e,"min"); N(e_max,e,"max");
-    N(e_short,e,"short"); N(e_long,e,"long"); N(e_speed,e,"speed");
+    N(e_speed,e,"speed");
     N(r_cast,r,"cast"); N(r_duration,r,"duration"); RANK(r_cd,r,"cooldowns"); RANK(r_speed,r,"speed");
     RANK(r_ad,r,"ad"); RANK(r_heal,r,"heal"); N(r_decay,r,"speed_decay"); N(r_interval,r,"decay_interval");
     N(r_size,r,"size");
@@ -188,7 +187,7 @@ Config read_config(const py::dict& d) {
         || c.w_range <= 0 || c.w_speed <= 0 || c.w_tether <= 0 || c.w_pull <= 0 || c.e_cd <= 0
         || c.w_back < 0 || c.w_front <= 0 || c.w_near <= 0 || c.w_far < c.w_near
         || c.e_min < 0 || c.e_max < c.e_min || c.e_speed <= 0 || c.r_cd <= 0 || c.r_duration <= 0
-        || c.r_cast <= 0 || c.r_interval <= 0 || c.p_cd <= 0 || c.f_cd <= 0) {
+        || c.r_cast <= 0 || c.r_interval <= 0 || c.p_cd <= 0 || c.f_cd <= 0 || c.f_max <= 0) {
         throw std::invalid_argument("invalid arena parameter range");
     }
     return c;
@@ -445,47 +444,6 @@ constexpr std::array<const char*,SEAT_METRICS> seat_metric_names{
     "aa_hit","passive_hit","q_cast","w_cast","r_cast","kill","complete"
 };
 
-// Version 3 predates the three Fighter timers and Projectile::origin_t.
-// An intervening build stored those fields under the same tag.
-constexpr auto fighter_prefix = offsetof(Fighter,aa_self_lock);
-constexpr auto fighter_suffix = offsetof(Fighter,mark_kind);
-constexpr auto old_fighter_size = sizeof(Fighter)-(fighter_suffix-fighter_prefix);
-constexpr auto old_projectile_size = offsetof(Projectile,origin_t);
-constexpr auto old_frame_size = 2*(old_fighter_size+sizeof(Missile)+sizeof(Tether)
-    +projectile_slots*old_projectile_size+world_slots*sizeof(WorldObject));
-static_assert(fighter_suffix-fighter_prefix == 3*sizeof(double));
-static_assert(old_projectile_size+sizeof(double) == sizeof(Projectile));
-static_assert(sizeof(Frame) == old_frame_size+6*sizeof(double)+2*projectile_slots*sizeof(double));
-
-void read_v3_frame(const char*& data, Frame& frame, const Game& game) {
-    auto read = [&](void* dest,std::size_t bytes) {
-        std::memcpy(dest,data,bytes);
-        data += bytes;
-    };
-    frame = {};
-    for (auto& p : frame.p) {
-        auto* bytes = reinterpret_cast<char*>(&p);
-        read(bytes,fighter_prefix);
-        read(bytes+fighter_suffix,sizeof(Fighter)-fighter_suffix);
-    }
-    read(&frame.missile,sizeof(frame.missile));
-    read(&frame.tether,sizeof(frame.tether));
-    for (int seat=0;seat<2;++seat) {
-        for (auto& shot : frame.projectiles[seat]) {
-            read(&shot,old_projectile_size);
-            if (shot.kind == MissileKind::AhriW)
-                shot.origin_t = shot.expires-game.config(seat).abilities[1].duration;
-            if (shot.kind == MissileKind::EkkoQ && !shot.returning && shot.left == 0) {
-                // A stationary Timewinder was already waiting for its return.
-                shot.accelerated = true;
-                shot.expires = shot.activate;
-                shot.origin_t = shot.expires-game.config(seat).abilities[0].duration;
-            }
-        }
-    }
-    read(&frame.objects,sizeof(frame.objects));
-}
-
 void summary(const Game& g, double* out) {
     std::copy(g.stats.begin(),g.stats.end(),out);
     out[METRICS] = g.now();
@@ -497,18 +455,63 @@ void summary(const Game& g, double* out) {
     if (max0 == max1) out[METRICS+4] = (std::max(0.,g.current.p[0].hp)-std::max(0.,g.current.p[1].hp))/max0;
 }
 
+struct ObservationArrays {
+    py::dict arrays;
+    Observation rows;
+    std::vector<py::ssize_t> shape;
+
+    ObservationArrays(std::vector<py::ssize_t> leading, bool privileged) : shape(std::move(leading)) {
+        rows = {
+            field<float>("global_feat",{global_fields.size()}),
+            field<std::uint8_t>("global_cats",{global_categories.size()}),
+            field<float>("fighter_feat",{2,fighter_fields.size()}),
+            field<std::uint8_t>("fighter_cats",{2,fighter_categories.size()}),
+            field<float>("entity_feat",{max_entities,entity_fields.size()}),
+            field<std::uint8_t>("entity_cats",{max_entities,entity_categories.size()}),
+            field<bool>("entity_mask",{max_entities}),
+            field<bool>("legal_cmd",{num_cmds}),
+            field<bool>("uses_dir",{num_cmds}),
+            field<bool>("uses_dist",{num_cmds}),
+            privileged ? field<float>("privileged_feat",{privileged_fields.size()}) : nullptr,
+            privileged ? field<float>("belief_target",{belief_fields.size()}) : nullptr,
+            privileged ? field<std::uint8_t>("belief_cast",{1}) : nullptr,
+        };
+    }
+
+    template<class T>
+    T* field(const char* name, std::initializer_list<py::ssize_t> tail) {
+        auto dims = shape;
+        dims.insert(dims.end(),tail);
+        py::array_t<T> array(dims);
+        auto* data = array.mutable_data();
+        arrays[name] = std::move(array);
+        return data;
+    }
+
+    Observation at(int row) const {
+        return {
+            rows.global_feat+row*global_fields.size(),rows.global_cats+row*global_categories.size(),
+            rows.fighter_feat+2*row*fighter_fields.size(),rows.fighter_cats+2*row*fighter_categories.size(),
+            rows.entity_feat+row*max_entities*entity_fields.size(),rows.entity_cats+row*max_entities*entity_categories.size(),
+            rows.entity_mask+row*max_entities,rows.legal_cmd+row*num_cmds,rows.uses_dir+row*num_cmds,rows.uses_dist+row*num_cmds,
+            rows.privileged_feat ? rows.privileged_feat+row*privileged_fields.size() : nullptr,
+            rows.belief_target ? rows.belief_target+row*belief_fields.size() : nullptr,
+            rows.belief_cast ? rows.belief_cast+row : nullptr,
+        };
+    }
+};
+
 struct Duel {
     std::vector<Config> configs;
     Game g;
     Duel(const py::object& d,std::uint64_t seed) : configs(read_configs(d)),g(configs.front(),configs.back(),seed,true) {
         if (configs.size() > 2) throw std::invalid_argument("Duel expects a spec or an ordered pair");
     }
-    py::tuple observe(int i, bool mirror, bool privileged = false) const {
+    py::dict observe(int i, bool mirror, bool privileged = false) const {
         if (i<0 || i>1) throw std::invalid_argument("seat must be 0 or 1");
-        py::array_t<float> o(obs_size);
-        py::array_t<bool> m(8);
-        g.observe(i,mirror,o.mutable_data(),m.mutable_data(),privileged);
-        return py::make_tuple(o,m);
+        ObservationArrays out({},privileged);
+        g.observe(i,mirror,out.at(0));
+        return out.arrays;
     }
     void scenario(std::array<std::array<double,2>,2> pos,std::array<double,2> hp) {
         for (int i=0;i<2;++i) {
@@ -527,7 +530,7 @@ struct Duel {
                 return int(v);
             };
             a[i] = point[i] ? g.point(integer(x[0],ATTACK_MOVE),{x[1],x[2]},i)
-                            : g.action(i,integer(x[0],FLASH),integer(x[1],15),integer(x[2],1),false);
+                            : g.action(i,integer(x[0],num_cmds-1),integer(x[1],num_dirs-1),integer(x[2],num_dists-1),false);
         }
         g.advance(a,ticks,apply);
     }
@@ -578,25 +581,22 @@ struct Batch {
         if (seeds.size()!=games.size()) throw std::invalid_argument("expected one seed per environment");
         for (int k=0;k<n;++k) reset(k,seeds[k]);
     }
-    py::tuple observe(bool privileged = false) const {
-        py::array_t<float> o({n,2,obs_size});
-        py::array_t<bool> m({n,2,8});
-        auto* obs=o.mutable_data();
-        auto* mask=m.mutable_data();
+    py::dict observe(bool privileged = false) const {
+        ObservationArrays out({n,2},privileged);
         {
             py::gil_scoped_release unlock;
             #pragma omp parallel for num_threads(threads) if(n>=64)
             for (int k=0;k<n;++k) for (int i=0;i<2;++i)
-                games[k].observe(i,mirror[k]==2,obs+(2*k+i)*obs_size,mask+(2*k+i)*8,privileged);
+                games[k].observe(i,mirror[k]==2,out.at(2*k+i));
         }
-        return py::make_tuple(o,m);
+        return out.arrays;
     }
     py::tuple advance(const Int& actions,bool include_seat_stats) {
         if(actions.ndim()!=3 || actions.shape(0)!=n || actions.shape(1)!=2 || actions.shape(2)!=3)
             throw std::invalid_argument("expected action shape [env, seat, 3]");
         auto* a = actions.data();
         for (int j=0;j<2*n;++j) {
-            if (a[3*j]<0 || a[3*j]>FLASH || a[3*j+1]<0 || a[3*j+1]>=16 || a[3*j+2]<0 || a[3*j+2]>=2)
+            if (a[3*j]<0 || a[3*j]>=num_cmds || a[3*j+1]<0 || a[3*j+1]>=num_dirs || a[3*j+2]<0 || a[3*j+2]>=num_dists)
                 throw std::invalid_argument("action out of range");
         }
         py::array_t<bool> term(n);
@@ -630,7 +630,7 @@ struct Batch {
                         if (done[k]) {
                             std::copy(g.seat_stats[i].begin(),g.seat_stats[i].end(),seat);
                             seat[SEAT_KILL] = g.clock.kill && g.current.p[1-i].hp <= 0;
-                            seat[SEAT_COMPLETE] = g.seat_stats_complete;
+                            seat[SEAT_COMPLETE] = true;
                         }
                     }
                 }
@@ -644,16 +644,14 @@ struct Batch {
         if (include_seat_stats) return py::make_tuple(term,scores,stats,per_seat);
         return py::make_tuple(term,scores,stats);
     }
-    std::size_t bytes_per_game(std::size_t frame_size,bool with_seat_stats) const {
-        return (c.delay_ticks+2)*frame_size+sizeof(Clock)+sizeof(Stats)
-            +(with_seat_stats ? sizeof(SeatStats)+1 : 0)
+    std::size_t bytes_per_game() const {
+        return (c.delay_ticks+2)*sizeof(Frame)+sizeof(Clock)+sizeof(Stats)+sizeof(SeatStats)
             +c.tail_ticks()*sizeof(double)+sizeof(Game::recent_trail)+1+sizeof(Matchup);
     }
-    static constexpr std::string_view state_magic = "LOLRL-native-4";
-    static constexpr std::string_view v3_magic = "LOLRL-native-3";
+    static constexpr std::string_view state_magic = "LOLRL-native-5";
     py::bytes state() const {
         std::string buffer(state_magic);
-        buffer.resize(state_magic.size()+n*bytes_per_game(sizeof(Frame),true));
+        buffer.resize(state_magic.size()+n*bytes_per_game());
         char* p=buffer.data()+state_magic.size();
         auto write=[&](const auto* data,std::size_t count) {
             std::size_t bytes=sizeof(*data)*count;
@@ -664,8 +662,6 @@ struct Batch {
             const auto& g=games[k];
             write(&g.current,1); write(&g.clock,1); write(&g.stats,1);
             write(&g.seat_stats,1);
-            unsigned char complete = g.seat_stats_complete;
-            write(&complete,1);
             write(g.history.data(),g.history.size()); write(g.distances.data(),g.distances.size());
             write(&g.recent_trail,1);
             write(&mirror[k],1);
@@ -674,12 +670,8 @@ struct Batch {
         return py::bytes(buffer);
     }
     void load(const std::string& buffer) {
-        bool v4 = buffer.compare(0,state_magic.size(),state_magic) == 0;
-        bool v3 = buffer.compare(0,v3_magic.size(),v3_magic) == 0;
-        auto matches_size = [&](std::size_t bytes) { return buffer.size() == state_magic.size()+n*bytes; };
-        bool old_frames = v3 && matches_size(bytes_per_game(old_frame_size,false));
-        auto stride = bytes_per_game(old_frames ? old_frame_size : sizeof(Frame),v4);
-        if ((!v4 && !v3) || !matches_size(stride))
+        auto stride = bytes_per_game();
+        if (buffer.compare(0,state_magic.size(),state_magic) != 0 || buffer.size() != state_magic.size()+n*stride)
             throw std::invalid_argument("native arena state version or size mismatch");
         const char* p=buffer.data()+state_magic.size();
         for (int k=0;k<n;++k) {
@@ -698,24 +690,11 @@ struct Batch {
             Matchup pair;
             std::memcpy(&pair,p+stride-sizeof(pair),sizeof(pair));
             g.set_matchup(configs[pair[0]],configs[pair[1]]);
-            auto read_frames = [&](Frame* frames,std::size_t count) {
-                if (old_frames) {
-                    for (std::size_t j=0;j<count;++j) read_v3_frame(p,frames[j],g);
-                } else read(frames,count);
-            };
-            read_frames(&g.current,1);
+            read(&g.current,1);
             read(&g.clock,1);
             read(&g.stats,1);
-            if (v4) {
-                unsigned char complete;
-                read(&g.seat_stats,1);
-                read(&complete,1);
-                g.seat_stats_complete = complete != 0;
-            } else {
-                g.seat_stats = {};
-                g.seat_stats_complete = g.clock.tick == 0;
-            }
-            read_frames(g.history.data(),g.history.size());
+            read(&g.seat_stats,1);
+            read(g.history.data(),g.history.size());
             read(g.distances.data(),g.distances.size());
             read(&g.recent_trail,1);
             read(&mirror[k],1);
@@ -726,32 +705,22 @@ struct Batch {
 }
 
 PYBIND11_MODULE(_arena,m) {
-    m.attr("OBS_SIZE")=obs_size;
-    std::vector<std::string> fields;
-    for(auto name:globals) fields.emplace_back(name);
-    for(auto prefix:{"own_","enemy_"}) for(auto name:player_names) fields.push_back(std::string(prefix)+name);
-    for(auto prefix:{"own_","enemy_"}) {
-        for(auto name:object_names) fields.push_back(std::string(prefix)+name);
-        fields.push_back(std::string(prefix)+"tether_left");
-    }
-    for(int i=0;i<8;++i) fields.push_back("last_"+std::to_string(i));
-    for(auto name:{"last_dx","last_dy","last_len","move_dx","move_dy","move_x","move_y","aa_locked_passive"})
-        fields.emplace_back(name);
-    for (auto prefix : {"own_","enemy_"}) {
-        for (auto name : extra_player_names) fields.push_back(std::string(prefix)+name);
-        for (int slot=0;slot<projectile_slots;++slot) for (auto name : projectile_fields)
-            fields.push_back(std::string(prefix)+"projectile_"+std::to_string(slot)+"_"+name);
-        for (int slot=0;slot<zone_slots;++slot) for (auto name : zone_fields)
-            fields.push_back(std::string(prefix)+"zone_"+std::to_string(slot)+"_"+name);
-    }
-    for (auto prefix : {"own_","enemy_"}) {
-        for (auto name : roster13_player_fields) fields.push_back(std::string(prefix)+name);
-        for (int slot=0;slot<observed_objects;++slot) for (auto name : world_object_fields)
-            fields.push_back(std::string(prefix)+"world_object_"+std::to_string(slot)+"_"+name);
-    }
-    m.attr("OBS_NAMES")=py::cast(fields);
-    m.attr("LEGACY_OBS_SIZE")=legacy_obs_size;
-    m.attr("ROSTER6_OBS_SIZE")=roster6_obs_size;
+    m.attr("NUM_CMDS")=num_cmds;
+    m.attr("NUM_DIRS")=num_dirs;
+    m.attr("NUM_DISTS")=num_dists;
+    m.attr("MAX_ENTITIES")=max_entities;
+    m.attr("AATROX_ENTITY_LIMIT")=aatrox_entity_limit;
+    m.attr("CHAMPIONS")=py::cast(champion_names);
+    m.attr("NUM_ENTITY_KINDS")=num_entity_kinds;
+    m.attr("OBS_FIELDS")=py::dict("global_feat"_a=global_fields,"global_cats"_a=global_categories,
+        "fighter_feat"_a=fighter_fields,"fighter_cats"_a=fighter_categories,
+        "entity_feat"_a=entity_fields,"entity_cats"_a=entity_categories,
+        "privileged_feat"_a=privileged_fields,"belief_target"_a=belief_fields,"belief_cast"_a=std::array{"enemy_true_cast"});
+    std::vector<std::string> kinds{"none"};
+    for (auto name : missile_names) if (*name) kinds.push_back(std::string("projectile:")+name);
+    for (auto name : zone_names) if (*name) kinds.push_back(std::string("zone:")+name);
+    for (auto name : object_names13) if (*name) kinds.push_back(std::string("world_object:")+name);
+    m.attr("ENTITY_KINDS")=py::cast(kinds);
     std::vector<std::string> names(stats_names.begin(),stats_names.end());
     for(auto name:{"duration","distance","tail_distance","kill","hp_diff"}) names.emplace_back(name);
     m.attr("METRIC_NAMES")=py::cast(names);

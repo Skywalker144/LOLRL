@@ -11,12 +11,13 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from .arena import Batch, CHAMPIONS, FIELDS, METRICS, OBS_SIZE, SEAT_METRICS, spec_champions
+from .arena import (ACTION_FIELDS, ENCODER_FIELDS, ENTITY_FIELDS, FIELDS, Batch, CHAMPIONS, METRICS,
+                    NUM_CMDS, NUM_DIRS, NUM_DISTS, OBS_SHAPES, SEAT_METRICS, entity_limit, select_obs,
+                    spec_champions)
 from .learning import Recipe, auxiliary_targets, lambda_returns, masked_mean, objective, segments
-from .policy import Factorized, LOGITS, Policy, PrivilegedCritic, logs, reset_hidden
+from .policy import ActionLogits, Policy, PrivilegedCritic, reset_hidden
 
-CHECKPOINT_VERSION = 3
-PREFIX_ENCODING = "bf16-zlib"
+CHECKPOINT_VERSION = 4
 HP_DIFF = METRICS.index("hp_diff")
 DURATION_IDX = METRICS.index("duration")
 KILL_IDX = METRICS.index("kill")
@@ -25,7 +26,6 @@ TAIL_DISTANCE_IDX = METRICS.index("tail_distance")
 SEAT_INDEX = {name: i for i, name in enumerate(SEAT_METRICS)}
 COMBAT_COUNTS = {"aa_hits": "aa_hit", "passive_hits": "passive_hit", "q_casts": "q_cast",
                  "w_casts": "w_cast", "r_casts": "r_cast"}
-CHAMPION_SLOTS = np.asarray([FIELDS[f"own_champion_{name}"] for name in CHAMPIONS], dtype=np.int64)
 PFSP_WINDOW = 64
 
 
@@ -51,13 +51,17 @@ def cpu_weights(model):
     return {name: value.detach().cpu().clone() for name, value in model.state_dict().items()}
 
 
+ACTOR_FIELDS = ENCODER_FIELDS + ACTION_FIELDS
+CRITIC_FIELDS = ENCODER_FIELDS + ("privileged_feat",)
+
+
 def _prefix_mask(prefix, age):
-    lengths = torch.as_tensor(age, device=prefix.device)
-    return torch.arange(prefix.shape[1], device=prefix.device) < lengths[:, None]
+    rows = prefix["global_feat"]
+    lengths = torch.as_tensor(age, device=rows.device)
+    return torch.arange(rows.shape[1], device=rows.device) < lengths[:, None]
 
 
 def _prefix_blocks(age):
-    # Bound temporary device allocations for long episodes in large batches.
     offset = 0
     for start in range(0, len(age), 64):
         seats = slice(start, start + 64)
@@ -66,20 +70,23 @@ def _prefix_blocks(age):
         offset = stop
 
 
-def _pack_prefix(prefix, valid, age, compress):
-    packed = torch.empty((int(age.sum()), prefix.shape[-1]), dtype=torch.bfloat16)
-    for seats, rows in _prefix_blocks(age):
-        packed[rows].copy_(prefix[seats][valid[seats]].to(device="cpu", dtype=torch.bfloat16))
-    if compress:
+def _pack_prefix(prefix, age):
+    valid = _prefix_mask(prefix, age)
+    encoded = {}
+    for key, field in prefix.items():
+        packed = torch.empty((int(age.sum()), *field.shape[2:]), dtype=field.dtype)
+        for seats, rows in _prefix_blocks(age):
+            packed[rows].copy_(field[seats][valid[seats]])
         raw = memoryview(packed.view(torch.uint8).numpy())
-        packed = torch.frombuffer(bytearray(zlib.compress(raw, level=1)), dtype=torch.uint8)
-    return packed
+        encoded[key] = torch.frombuffer(bytearray(zlib.compress(raw, level=1)), dtype=torch.uint8)
+    return encoded
 
 
-def _decode_prefix(encoded, rows, features):
+def _decode_prefix(encoded, rows, field):
     if encoded.ndim != 1 or encoded.dtype != torch.uint8:
         raise ValueError("Invalid compressed training prefix")
-    size = rows * features * 2
+    shape = (rows, *field.shape[2:])
+    size = math.prod(shape) * field.element_size()
     decoder = zlib.decompressobj()
     try:
         raw = decoder.decompress(memoryview(encoded.numpy()), max_length=size + 1)
@@ -88,17 +95,28 @@ def _decode_prefix(encoded, rows, features):
     if len(raw) != size or not decoder.eof or decoder.unused_data:
         raise ValueError("Invalid compressed training prefix length")
     if not size:
-        return torch.empty((rows, features), dtype=torch.bfloat16)
-    return torch.frombuffer(bytearray(raw), dtype=torch.bfloat16).reshape(rows, features)
+        return torch.empty(shape, dtype=field.dtype)
+    return torch.frombuffer(bytearray(raw), dtype=field.dtype).reshape(shape)
+
+
+def _restore_prefix(target, encoded, age):
+    if target.keys() != encoded.keys():
+        raise ValueError("Invalid training prefix fields")
+    valid = _prefix_mask(target, age)
+    for key, field in target.items():
+        packed = _decode_prefix(encoded[key], int(age.sum()), field)
+        for seats, rows in _prefix_blocks(age):
+            field[seats][valid[seats]] = packed[rows].to(field.device)
 
 
 @dataclass
 class Rollout:
-    obs: torch.Tensor
-    legal: torch.Tensor
-    logits: torch.Tensor
-    mag_logits: torch.Tensor | None
-    privileged: torch.Tensor | None
+    obs: dict[str, torch.Tensor]
+    logits: ActionLogits
+    mag_logits: ActionLogits | None
+    privileged: dict[str, torch.Tensor] | None
+    belief: torch.Tensor | None
+    belief_cast: torch.Tensor | None
     actions: torch.Tensor
     advantage: torch.Tensor
     target: torch.Tensor
@@ -122,14 +140,13 @@ class Trainer:
         self.rng = np.random.default_rng(seed)
         self.generator = torch.Generator(device=self.device).manual_seed(seed + 1)
         self.batch = Batch(spec, cfg.envs, seed, cfg.threads)
-        self.net = Policy(cfg.width, cfg.layers, cfg.auxiliary_weight > 0, cfg.aim_bias).to(self.device)
+        self.net = Policy(cfg.width, cfg.layers, cfg.auxiliary_weight > 0, cfg.aim_bias, cfg.entity_dim).to(self.device)
         self.ema = deepcopy(self.net).eval().requires_grad_(False)
         self.magnet = None if cfg.magnet_mode == "uniform" else deepcopy(self.ema)
-        self.critic = PrivilegedCritic(cfg.critic_width).to(self.device) if cfg.privileged_critic else None
+        self.critic = PrivilegedCritic(cfg.critic_width, cfg.layers, cfg.entity_dim).to(self.device) if cfg.privileged_critic else None
         self.optimizer = self.make_optimizer(self.net, cfg.lr)
         self.critic_optimizer = self.make_optimizer(self.critic, cfg.lr * cfg.critic_lr_scale) if self.critic else None
         self.forward = torch.compile(self.net, dynamic=True) if cfg.compile else self.net
-        self.policy = Factorized(self.device)
         self.update = 0
         self.grad_steps = 0
         self.size = cfg.envs * 2
@@ -137,8 +154,9 @@ class Trainer:
         a = (spec if isinstance(spec, dict) else spec[0])["arena"]
         self.limit = a["limit"]
         horizon = math.ceil(math.ceil(self.limit * a["hz"]) / a["decision_ticks"])
-        self.prefix = torch.zeros((self.size, horizon, OBS_SIZE), device=self.device)
-        self.prefix_priv = torch.zeros_like(self.prefix) if self.critic else None
+        self.entity_count = entity_limit(spec)
+        self.prefix = self.observation_storage((self.size, horizon), ENCODER_FIELDS)
+        self.prefix_priv = self.observation_storage((self.size, horizon), CRITIC_FIELDS) if self.critic else None
         self.age = np.zeros(self.size, dtype=np.int64)
         self.h = self.net.initial(self.size, self.device)
         self.h_mag = self.magnet.initial(self.size, self.device) if self.magnet else None
@@ -216,76 +234,135 @@ class Trainer:
     def tensor(self, arr):
         return torch.as_tensor(arr, device=self.device)
 
-    @torch.no_grad()
-    def inference(self, obs, h):
-        with self.amp():
-            logits, value, _, next_h = self.forward(obs[None], h.clone())
-            assignments = self.assignment.reshape(-1)
-            for key in np.unique(assignments[assignments >= 0]):
-                idx = self.tensor(np.flatnonzero(assignments == key))
-                model = self.pool_model(key)
+    def observation_storage(self, leading, fields):
+        store = {}
+        for key in fields:
+            tail = OBS_SHAPES[key]
+            if key in ENTITY_FIELDS:
+                tail = (self.entity_count, *tail[1:])
+            dtype = (torch.bfloat16 if key.endswith("_feat") else torch.uint8 if key.endswith("_cats")
+                     else torch.bool)
+            store[key] = torch.empty((*leading, *tail), device=self.device, dtype=dtype)
+        return store
+
+    def observation(self, native, fields):
+        result = {}
+        for key in fields:
+            values = native[key]
+            if key in ENTITY_FIELDS:
+                values = values[:, :, :self.entity_count]
+            dtype = torch.bfloat16 if key.endswith("_feat") else None
+            result[key] = torch.as_tensor(np.ascontiguousarray(values), device=self.device, dtype=dtype).flatten(0, 1)
+        return result
+
+    def logits_storage(self, *leading):
+        return ActionLogits(*(torch.empty((*leading, *shape), device=self.device) for shape in
+                              ((NUM_CMDS,), (NUM_CMDS, NUM_DIRS), (NUM_DISTS,))))
+
+    def actor_groups(self):
+        assignments = self.assignment.reshape(-1)
+        keys = np.unique(assignments)
+        if len(keys) == 1:
+            return [(slice(None), self.net)]
+        groups = []
+        for key in keys:
+            model = self.net if key < 0 else self.pool_model(key)
+            if key >= 0:
                 self.active_models[key] = model
-                l, v, _, h_group = model(obs[None, idx], h[:, idx])
-                logits[:, idx], value[:, idx], next_h[:, idx] = l, v, h_group
-        return logits[0], value[0], next_h.float()
+            groups.append((self.tensor(np.flatnonzero(assignments == key)), model))
+        return groups
+
+    @torch.no_grad()
+    def inference(self, obs, hidden, groups, *, actions=True):
+        value = torch.empty(self.size, device=self.device)
+        if actions:
+            logits = self.logits_storage(self.size)
+            orders = torch.empty((self.size, 3), device=self.device, dtype=torch.int32)
+            next_hidden = torch.empty_like(hidden)
+        with self.amp():
+            for idx, model in groups:
+                group = {key: x[None, idx] for key, x in obs.items()}
+                trunk, v, _, h = model(group, hidden[:, :, idx], auxiliary=False)
+                value[idx] = v[0]
+                if actions:
+                    action, props = model.sample(trunk, group, self.generator)
+                    orders[idx] = action[0].int()
+                    for out, prop in zip(logits, props):
+                        out[idx] = prop[0]
+                    next_hidden[:, :, idx] = h
+        if actions:
+            return orders, logits, value, next_hidden
+        return value
 
     @torch.no_grad()
     def collect(self):
         t, s = self.steps, self.size
-        o = torch.empty((t, s, OBS_SIZE), device=self.device)
-        m = torch.empty((t, s, 8), device=self.device, dtype=torch.bool)
-        logits = torch.empty((t, s, LOGITS), device=self.device)
-        mag_logits = torch.empty_like(logits) if self.magnet else None
-        privileged = torch.empty_like(o) if self.critic else None
+        o = self.observation_storage((t, s), ACTOR_FIELDS)
+        logits = self.logits_storage(t, s)
+        mag_logits = self.logits_storage(t, s) if self.magnet else None
+        privileged = self.observation_storage((t, s), CRITIC_FIELDS) if self.critic else None
+        belief = torch.empty((t, s, *OBS_SHAPES["belief_target"]), device=self.device) if self.net.aux else None
+        belief_cast = torch.empty((t, s), device=self.device, dtype=torch.uint8) if self.net.aux else None
         actions = torch.empty((t, s, 3), device=self.device, dtype=torch.int32)
         values = torch.empty((t+1, s), device=self.device)
-        h0 = []
-        critic_h0 = []
+        h0, critic_h0 = [], []
         ends = np.empty((t, s), dtype=bool)
         learner = np.empty((t, s), dtype=bool)
         scores = np.zeros((t, s), dtype=np.float32)
         hp_after = np.empty((t, self.cfg.envs, 2), dtype=np.float32)
-        tactic = []
-        finished_matches = []
-        obs, legal = self.batch.observe()
+        tactic, finished_matches = [], []
+        native = self.batch.observe()
+        groups = self.actor_groups()
         seat = torch.arange(s, device=self.device)
         for k in range(t):
             if k % self.cfg.chunk == 0:
-                h0.append(self.h.clone())
+                h0.append(self.h)
                 if self.critic:
-                    critic_h0.append(self.h_critic.clone())
+                    critic_h0.append(self.h_critic)
             learner[k] = self.assignment.reshape(-1) == -1
-            o[k].copy_(self.tensor(obs.reshape(s, -1)))
-            m[k].copy_(self.tensor(legal.reshape(s, -1)))
+            obs = self.observation(native, ACTOR_FIELDS)
             age = self.tensor(self.age)
-            self.prefix[seat, age] = o[k]
-            if self.critic:
-                immediate, _ = self.batch.observe_privileged()
-                privileged[k].copy_(self.tensor(immediate.reshape(s, -1)))
-                self.prefix_priv[seat, age] = privileged[k]
+            for key, field in obs.items():
+                o[key][k].copy_(field)
+                if key in self.prefix:
+                    self.prefix[key][seat, age] = field
+            if self.critic or self.net.aux:
+                immediate = self.batch.observe_privileged()
+                if self.net.aux:
+                    belief[k].copy_(self.tensor(immediate["belief_target"].reshape(s, -1)))
+                    belief_cast[k].copy_(self.tensor(immediate["belief_cast"].reshape(s)))
+                if self.critic:
+                    for key, field in self.observation(immediate, CRITIC_FIELDS).items():
+                        privileged[key][k].copy_(field)
+                        self.prefix_priv[key][seat, age] = field
             self.age += 1
-            prop, v, self.h = self.inference(o[k], self.h)
+            orders, prop, v, self.h = self.inference(obs, self.h, groups)
+            actions[k] = orders
             with self.amp():
                 if self.magnet:
-                    reference, _, _, hidden = self.magnet(o[k:k+1], self.h_mag)
-                    mag_logits[k], self.h_mag = reference[0], hidden.float()
+                    trunk, _, _, self.h_mag = self.magnet(select_obs(o, slice(k, k+1)), self.h_mag, auxiliary=False)
+                    reference = self.magnet.action_logits(trunk, orders[None])
+                    for dest, src in zip(mag_logits, reference):
+                        dest[k] = src[0]
                 if self.critic:
-                    prediction, self.h_critic = self.critic(o[k:k+1], privileged[k:k+1], self.h_critic)
+                    prediction, self.h_critic = self.critic(select_obs(privileged, slice(k, k+1)), self.h_critic)
                     v = prediction[0]
-            logits[k], values[k] = prop, v.sigmoid()
-            actions[k] = self.policy.sample(prop, m[k], self.generator)
+            for dest, src in zip(logits, prop):
+                dest[k] = src
+            values[k] = v.sigmoid()
             done, outcome, stats, seat_stats = self.batch.advance(
-                actions[k].cpu().numpy().reshape(-1, 2, 3), seat_stats=True)
+                orders.cpu().numpy().reshape(-1, 2, 3), seat_stats=True)
             if done.any():
                 scores[k, ::2], scores[k, 1::2] = terminal_rewards(done, outcome, stats, self.limit, self.cfg)
-                heroes = obs[done][:, :, CHAMPION_SLOTS].argmax(axis=2)
+                heroes = native["fighter_cats"][done, :, 0, FIELDS["fighter_cats"]["champion_id"]]
                 match_stats = stats[done]
                 finished_matches.append((heroes, outcome[done], match_stats, seat_stats[done]))
                 tactic.append(match_stats)
             d = np.repeat(done, 2)
             ends[k] = d
-            obs, legal = self.batch.observe()
-            diff = obs[:, 0, FIELDS["own_hp"]] - obs[:, 1, FIELDS["own_hp"]]
+            native = self.batch.observe()
+            hp = native["fighter_feat"][:, :, 0, FIELDS["fighter_feat"]["hp"]]
+            diff = hp[:, 0] - hp[:, 1]
             diff[done] = stats[done, HP_DIFF]
             hp_after[k, :, 0], hp_after[k, :, 1] = diff, -diff
             if done.any():
@@ -298,14 +375,14 @@ class Trainer:
                 self.age[d] = 0
                 self.record_results(done, outcome)
                 self.assign(np.flatnonzero(done))
-        last_obs = self.tensor(obs.reshape(s, -1))
+                groups = self.actor_groups()
         if self.critic:
-            immediate, _ = self.batch.observe_privileged()
+            immediate = self.observation(self.batch.observe_privileged(), CRITIC_FIELDS)
             with self.amp():
-                prediction, _ = self.critic(last_obs[None], self.tensor(immediate.reshape(1, s, -1)), self.h_critic)
+                prediction, _ = self.critic(select_obs(immediate, None), self.h_critic)
             v = prediction[0]
         else:
-            _, v, _ = self.inference(last_obs, self.h)
+            v = self.inference(self.observation(native, ACTOR_FIELDS), self.h, groups, actions=False)
         values[-1] = v.sigmoid()
         value_cpu = values.cpu().numpy()
         advantage = lambda_returns(value_cpu, scores, ends, self.cfg.adv_lambda) - value_cpu[:-1]
@@ -318,33 +395,30 @@ class Trainer:
         aux, valid = auxiliary_targets(hp_after, ends[:, ::2])
         target_t = self.tensor(target)
         learner_t = self.tensor(learner)
-        roster = self._roster_summary(o, m, logits, actions, values[:-1], target_t,
-                                      learner_t, finished_matches)
-        return Rollout(o, m, logits, mag_logits, privileged, actions, self.tensor(advantage), target_t,
+        roster = self._roster_summary(o, logits, actions, values[:-1], target_t, learner_t, finished_matches)
+        return Rollout(o, logits, mag_logits, privileged, belief, belief_cast, actions, self.tensor(advantage), target_t,
                        self.tensor(aux.reshape(t, s, 2)), self.tensor(valid.reshape(t, s).copy()),
                        ends, learner_t, self.tensor(keep), torch.stack(h0),
                        torch.stack(critic_h0) if critic_h0 else None,
-                       np.concatenate(tactic) if tactic else np.empty((0, len(METRICS))),
-                       roster)
+                       np.concatenate(tactic) if tactic else np.empty((0, len(METRICS))), roster)
 
     @torch.no_grad()
-    def _roster_summary(self, obs, legal, logits, actions, values, target, learner_mask, finished_matches):
-        slot_tensor = self.tensor(CHAMPION_SLOTS)
-        champ_ids = obs[..., slot_tensor].argmax(dim=-1)
+    def _roster_summary(self, obs, logits, actions, values, target, learner_mask, finished_matches):
+        champ_ids = obs["fighter_cats"][..., 0, FIELDS["fighter_cats"]["champion_id"]]
         cmds = actions[..., 0].long()
-        cmd_logp = logs(logits, legal)[0]
+        cmd_logp = F.log_softmax(logits.cmd.masked_fill(~obs["legal_cmd"], -1e9), dim=-1)
         ent_cmd = -(cmd_logp.exp() * cmd_logp).sum(-1)
         val_bce = F.binary_cross_entropy(values.clamp(1e-6, 1. - 1e-6), target, reduction="none")
 
         active_cmds = cmds[learner_mask]
-        cmd_counts = torch.bincount(active_cmds, minlength=8).cpu().tolist()
+        cmd_counts = torch.bincount(active_cmds, minlength=NUM_CMDS).cpu().tolist()
         per_champ = {}
         for idx, name in enumerate(CHAMPIONS):
             if name not in self.roster_champions:
                 continue
             mask = learner_mask & (champ_ids == idx)
             steps = int(mask.sum().item())
-            c_cmds = torch.bincount(cmds[mask], minlength=8).cpu().tolist() if steps else [0] * 8
+            c_cmds = torch.bincount(cmds[mask], minlength=NUM_CMDS).cpu().tolist() if steps else [0] * NUM_CMDS
             per_champ[name] = {
                 "steps": steps,
                 "cmd_counts": c_cmds,
@@ -406,20 +480,19 @@ class Trainer:
     @torch.no_grad()
     def refresh(self):
         """Recompute recurrent states in their updated networks' hidden spaces."""
+        def prefix_at(prefix, seats, steps):
+            return {key: field[seats, :steps].transpose(0, 1) for key, field in prefix.items()}
+
         idx = np.flatnonzero((self.age > 0) & (self.assignment.reshape(-1) == -1))
-        for gpu, lengths, steps in self.prefix_groups(idx):
-            with self.amp():
-                obs = self.prefix[gpu, :steps].transpose(0, 1)
-                self.h[:, gpu] = self.net.rehydrate(obs, lengths)
-        if self.magnet or self.critic:
-            for gpu, lengths, steps in self.prefix_groups(np.flatnonzero(self.age > 0)):
-                with self.amp():
-                    obs = self.prefix[gpu, :steps].transpose(0, 1)
+        with self.amp():
+            for gpu, lengths, steps in self.prefix_groups(idx):
+                self.h[:, :, gpu] = self.net.rehydrate(prefix_at(self.prefix, gpu, steps), lengths)
+            if self.magnet or self.critic:
+                for gpu, lengths, steps in self.prefix_groups(np.flatnonzero(self.age > 0)):
                     if self.magnet:
-                        self.h_mag[:, gpu] = self.magnet.rehydrate(obs, lengths)
+                        self.h_mag[:, :, gpu] = self.magnet.rehydrate(prefix_at(self.prefix, gpu, steps), lengths)
                     if self.critic:
-                        immediate = self.prefix_priv[gpu, :steps].transpose(0, 1)
-                        self.h_critic[:, gpu] = self.critic.rehydrate(obs, immediate, lengths)
+                        self.h_critic[:, :, gpu] = self.critic.rehydrate(prefix_at(self.prefix_priv, gpu, steps), lengths)
 
     def train_step(self):
         if self.device.type == "cuda":
@@ -447,18 +520,21 @@ class Trainer:
                 continue
             initial = self.tensor(starts.clip(min=0))
             fresh = self.tensor(starts < 0)
-            h = rollout.hidden[initial, :, ss].transpose(0, 1).contiguous()
-            h = reset_hidden(h, fresh)
-            obs, target = rollout.obs[tt, ss], rollout.target[tt, ss]
+            h = reset_hidden(rollout.hidden[initial, :, :, ss].permute(1, 2, 0, 3), fresh)
+            obs, target = select_obs(rollout.obs, (tt, ss)), rollout.target[tt, ss]
+            action = rollout.actions[tt, ss]
             with self.amp():
-                prop, value, aux_pred, _ = self.forward(obs, h)
+                trunk, value, aux_pred, _ = self.forward(obs, h)
+                prop = self.net.action_logits(trunk, action)
                 if self.critic:
-                    h_critic = rollout.critic_hidden[initial, :, ss].transpose(0, 1).contiguous()
-                    privileged_value, _ = self.critic(obs, rollout.privileged[tt, ss], reset_hidden(h_critic, fresh))
-            magnet = rollout.mag_logits[tt, ss] if self.magnet else None
-            loss, metrics = objective(prop, value, aux_pred, rollout.logits[tt, ss], rollout.actions[tt, ss],
-                                      rollout.legal[tt, ss], rollout.advantage[tt, ss], target, rollout.aux[tt, ss],
-                                      rollout.aux_valid[tt, ss], active, selected, self.policy, cfg, alphas, magnet)
+                    h_critic = rollout.critic_hidden[initial, :, :, ss].permute(1, 2, 0, 3)
+                    privileged_value, _ = self.critic(select_obs(rollout.privileged, (tt, ss)), reset_hidden(h_critic, fresh))
+            magnet = rollout.mag_logits.at((tt, ss)) if self.magnet else None
+            belief = rollout.belief[tt, ss] if aux_pred is not None else None
+            cast = rollout.belief_cast[tt, ss] if aux_pred is not None else None
+            loss, metrics = objective(prop, value, aux_pred, rollout.logits.at((tt, ss)), action, obs,
+                                      rollout.advantage[tt, ss], target, rollout.aux[tt, ss],
+                                      rollout.aux_valid[tt, ss], belief, cast, active, selected, cfg, alphas, magnet)
             self.optimizer.zero_grad(set_to_none=True)
             if self.critic_optimizer:
                 self.critic_optimizer.zero_grad(set_to_none=True)
@@ -493,7 +569,7 @@ class Trainer:
         result = dict(zip(metrics, aggregated.cpu().tolist()))
         end = time.perf_counter()
         roster = rollout.roster or {}
-        cmd_counts = roster.get("cmd_counts") or [0] * 8
+        cmd_counts = roster.get("cmd_counts") or [0] * NUM_CMDS
         cmd_total = sum(cmd_counts)
         champ_stats = (roster.get("champions") or {}).values()
         ents = [c["entropy_cmd"] for c in champ_stats if c.get("entropy_cmd") is not None]
@@ -518,18 +594,16 @@ class Trainer:
     def policy_payload(self):
         return dict(version=CHECKPOINT_VERSION, update=self.update, ema=cpu_weights(self.ema),
                     config=asdict(self.cfg), spec=self.spec, kind="mirror-policy",
-                    champions=list(spec_champions(self.spec)), obs_size=OBS_SIZE)
+                    champions=list(spec_champions(self.spec)))
 
-    def state(self, *, compress_prefixes=False):
+    def state(self):
         age = torch.from_numpy(self.age.copy())
-        valid = _prefix_mask(self.prefix, age)
-        # Save only the active rows in seat order. Training and rehydration use float32 buffers.
         payload = self.policy_payload() | dict(
-            kind="mirror-training", net=cpu_weights(self.net), optim=self.optimizer.state_dict(), pool=self.pool,
+            kind="mirror-training", net=cpu_weights(self.net), optim=deepcopy(self.optimizer.state_dict()), pool=self.pool,
             recent=list(self.recent), archive=list(self.archive),
             pfsp_outcomes={key: list(scores) for key, scores in self.pfsp_outcomes.items()},
             assignment=torch.from_numpy(self.assignment.copy()), native=self.batch.state(),
-            age=age, prefix_packed=_pack_prefix(self.prefix, valid, self.age, compress_prefixes),
+            age=age, prefix_packed=_pack_prefix(self.prefix, self.age),
             hidden=self.h.to("cpu", copy=True), seed=self.seed, grad_steps=self.grad_steps,
             numpy_rng=self.rng.bit_generator.state, torch_rng=torch.get_rng_state(), generator=self.generator.get_state(),
             cuda_rng=torch.cuda.get_rng_state(self.device) if self.device.type == "cuda" else None,
@@ -537,17 +611,15 @@ class Trainer:
         if self.magnet:
             payload.update(magnet=cpu_weights(self.magnet), hidden_mag=self.h_mag.to("cpu", copy=True))
         if self.critic:
-            payload.update(critic=cpu_weights(self.critic), critic_optim=self.critic_optimizer.state_dict(),
-                           prefix_priv_packed=_pack_prefix(self.prefix_priv, valid, self.age, compress_prefixes),
+            payload.update(critic=cpu_weights(self.critic), critic_optim=deepcopy(self.critic_optimizer.state_dict()),
+                           prefix_priv_packed=_pack_prefix(self.prefix_priv, self.age),
                            hidden_critic=self.h_critic.to("cpu", copy=True))
-        if compress_prefixes:
-            payload["prefix_encoding"] = PREFIX_ENCODING
         return payload
 
     def restore(self, data):
         if data.get("kind") != "mirror-training":
             raise ValueError("Unsupported training checkpoint")
-        if data.get("version") != CHECKPOINT_VERSION or data.get("obs_size") != OBS_SIZE:
+        if data.get("version") != CHECKPOINT_VERSION:
             raise ValueError("Training checkpoint uses an incompatible native arena or observation layout")
 
         def normalized(spec):
@@ -555,7 +627,7 @@ class Trainer:
             return tuple({"champion": "aatrox"} | item for item in specs)
 
         try:
-            config = dict(timeout_value=Recipe.timeout_value, kill_time_bonus=Recipe.kill_time_bonus) | data["config"]
+            config = data["config"]
             Recipe(**config).validate()
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError("Invalid checkpoint recipe") from exc
@@ -563,43 +635,25 @@ class Trainer:
         if config != asdict(self.cfg) or not same_spec or data["seed"] != self.seed:
             raise ValueError("Checkpoint recipe, game specification, and seed must match")
         age = data["age"].numpy().copy()
-        if age.shape != self.age.shape or np.any((age < 0) | (age > self.prefix.shape[1])):
+        if age.shape != self.age.shape or np.any((age < 0) | (age > self.prefix["global_feat"].shape[1])):
             raise ValueError("Invalid training prefix ages")
-        rows = int(age.sum())
-        valid = _prefix_mask(self.prefix, age) if "prefix_packed" in data else None
-        encoding = data.get("prefix_encoding")
-        if encoding is not None and (encoding != PREFIX_ENCODING or valid is None):
-            raise ValueError("Unsupported training prefix encoding")
-
-        def restore_prefix(name, target):
-            if valid is not None:
-                packed = data[f"{name}_packed"]
-                if encoding == PREFIX_ENCODING:
-                    packed = _decode_prefix(packed, rows, target.shape[-1])
-                if packed.shape != (rows, target.shape[-1]) or packed.dtype != torch.bfloat16:
-                    raise ValueError("Invalid packed training prefix")
-                for seats, section in _prefix_blocks(age):
-                    target[seats][valid[seats]] = packed[section].to(device=target.device, dtype=target.dtype)
-            else:
-                dense = data[name]
-                target[:, :dense.shape[1]].copy_(dense)
 
         self.update, self.grad_steps = data["update"], data["grad_steps"]
         self.net.load_state_dict(data["net"])
         self.ema.load_state_dict(data["ema"])
-        self.optimizer.load_state_dict(data["optim"])
+        self.optimizer.load_state_dict(deepcopy(data["optim"]))
         if self.magnet:
             self.magnet.load_state_dict(data["magnet"])
             self.h_mag = data["hidden_mag"].to(self.device)
         if self.critic:
             self.critic.load_state_dict(data["critic"])
-            self.critic_optimizer.load_state_dict(data["critic_optim"])
-            restore_prefix("prefix_priv", self.prefix_priv)
+            self.critic_optimizer.load_state_dict(deepcopy(data["critic_optim"]))
+            _restore_prefix(self.prefix_priv, data["prefix_priv_packed"], age)
             self.h_critic = data["hidden_critic"].to(self.device)
         self.batch.restore(data["native"])
         self.assignment = data["assignment"].numpy().copy()
         self.age = age
-        restore_prefix("prefix", self.prefix)
+        _restore_prefix(self.prefix, data["prefix_packed"], age)
         self.h = data["hidden"].to(self.device)
         self.pool = {key: {name: value.to("cpu", copy=True) for name, value in weights.items()}
                      for key, weights in data["pool"].items()}

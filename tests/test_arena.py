@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from ataraxos import _arena
-from ataraxos.arena import Batch, Cmd, Duel, FIELDS, METRICS, load_spec
+from ataraxos.arena import Batch, Cmd, Duel, ENTITY_KINDS, FIELDS, METRICS, NUM_DIRS, NUM_DISTS, load_spec
 
 N = (Cmd.NOOP, 0, 0)
 MX = (Cmd.MOVE, 0, 0)
@@ -26,7 +26,11 @@ def stat(g, name):
 
 
 def field(o, name):
-    return o[FIELDS[name]]
+    side, _, key = name.partition("_")
+    if side in ("own", "enemy"):
+        group = "fighter_cats" if key in FIELDS["fighter_cats"] else "fighter_feat"
+        return o[group][int(side == "enemy"), FIELDS[group][key]]
+    return o["global_feat"][FIELDS["global_feat"][name]]
 
 
 def test_stats_and_spawn():
@@ -76,7 +80,7 @@ def test_q_dash_and_flash_translate_locked_direction():
             g.advance(((Cmd.E, 0, 300), N), points=(True, False), ticks=14)
         else:
             advance(g, (Cmd.Q, 0, 0), ticks=4)
-            snap = advance(g, (cmd, 0, 1), ticks=14)
+            snap = advance(g, (cmd, 0, NUM_DISTS-1), ticks=14)
             assert snap["players"][0]["pos"][0] == pytest.approx(shift)
         assert stat(g, "q1_sweet") == 1
         assert stat(g, "qe" if cmd == Cmd.E else "qflash") == 1
@@ -85,12 +89,12 @@ def test_q_dash_and_flash_translate_locked_direction():
 def test_q_e_flash_combo_and_w_flash_origin():
     g = duel(930)
     advance(g, (Cmd.Q, 0, 0), ticks=2)
-    advance(g, (Cmd.E, 0, 0), ticks=2)
-    advance(g, (Cmd.FLASH, 0, 0), ticks=14)
+    advance(g, (Cmd.E, 0, 1), ticks=2)
+    advance(g, (Cmd.FLASH, 0, 2), ticks=14)
     assert stat(g, "qe") == stat(g, "qflash") == stat(g, "q1_sweet") == 1
     g = duel(930)
     advance(g, (Cmd.W, 0, 0), ticks=2)
-    state = advance(g, (Cmd.FLASH, 0, 1), ticks=6)
+    state = advance(g, (Cmd.FLASH, 0, NUM_DISTS-1), ticks=6)
     assert state["missiles"][0]["pos"] == pytest.approx((400, 0))
     assert advance(g, ticks=10)["tethers"]
 
@@ -101,11 +105,11 @@ def test_q_recast_window_and_cd_start():
     assert first["q_stage"] == 2
     assert first["q_window"] == pytest.approx(3.4)
     assert first["q_cd"] == 0
-    assert not g.observe(0)[1][Cmd.Q]
+    assert not g.observe(0)["legal_cmd"][Cmd.Q]
     assert advance(g, ticks=102)["players"][0]["q_cd"] == pytest.approx(10)
-    assert not g.observe(0)[1][Cmd.Q]
+    assert not g.observe(0)["legal_cmd"][Cmd.Q]
     advance(g, ticks=300)
-    assert g.observe(0)[1][Cmd.Q]
+    assert g.observe(0)["legal_cmd"][Cmd.Q]
     g = duel(400)
     for _ in range(2):
         advance(g, (Cmd.Q, 0, 0), ticks=30)
@@ -123,19 +127,19 @@ def test_w_hit_speed_slow_pull_damage_and_escape():
     impact = (30 + .4*79.75)*100/156.96
     assert hit["players"][1]["hp"] == pytest.approx(1100.3 - impact + .995/30)
     assert hit["players"][1]["ms"] == pytest.approx(345*.75)
-    advance(g, b=(Cmd.MOVE, 4, 0), ticks=14)
+    advance(g, b=(Cmd.MOVE, NUM_DIRS//4, 0), ticks=14)
     g.advance((N, (Cmd.STOP, 0, 0)), points=(False,True), ticks=30)
     assert stat(g, "w_pull") == 0
     state = advance(g)
     assert state["players"][1]["pull"]
     assert stat(g, "w_pull") == 1
-    assert sum(g.observe(1)[1]) == 1
+    assert sum(g.observe(1)["legal_cmd"]) == 1
     assert advance(g, ticks=15)["players"][1]["pos"] == pytest.approx((500,0))
 
     for cmd in [Cmd.MOVE, Cmd.FLASH, Cmd.E]:
         g = duel(500)
         advance(g, (Cmd.W, 0, 0), ticks=14)
-        snap = advance(g, b=(cmd, 4, 1), ticks=30)
+        snap = advance(g, b=(cmd, NUM_DIRS//4, NUM_DISTS-1), ticks=30)
         assert not snap["tethers"]
         assert stat(g, "w_escape") == 1
         assert stat(g, "w_pull") == 0
@@ -239,7 +243,7 @@ def test_combat_events_are_tick_local_and_use_post_mitigation_numbers():
 
 def test_passive_aa_range_damage_healing_and_reduction():
     g = duel(354, hp=(800, 1100.3))
-    assert g.observe(0)[1][Cmd.ATTACK]
+    assert g.observe(0)["legal_cmd"][Cmd.ATTACK]
     hp = advance(g, (Cmd.ATTACK, 0, 0), ticks=8)["players"][1]["hp"]
     assert hp == pytest.approx(1100.3)
     snap = advance(g)
@@ -251,7 +255,7 @@ def test_passive_aa_range_damage_healing_and_reduction():
     assert p["hp"] == pytest.approx(800 + .995*.3 + .16*damage + magic)
     assert p["passive_cd"] == pytest.approx(a["passive_cd"]-2)
     assert p["aa_range"] == 305
-    assert not g.observe(0)[1][Cmd.ATTACK]
+    assert not g.observe(0)["legal_cmd"][Cmd.ATTACK]
     g = duel(500)
     g.scenario(((0,0),(500,0)), (800,1100.3))
     advance(g, (Cmd.ATTACK,0,0), ticks=9)
@@ -282,9 +286,9 @@ def test_attack_move_and_e_attack_reset():
     advance(g, (Cmd.ATTACK, 0, 0), ticks=9)
     assert stat(g, "aa_hit") == 1
     advance(g, (Cmd.MOVE, 4, 0), ticks=1)
-    assert not g.observe(0)[1][Cmd.ATTACK]
+    assert not g.observe(0)["legal_cmd"][Cmd.ATTACK]
     advance(g, (Cmd.E, 0, 0), ticks=6)
-    assert g.observe(0)[1][Cmd.ATTACK]
+    assert g.observe(0)["legal_cmd"][Cmd.ATTACK]
     advance(g, (Cmd.ATTACK, 0, 0), ticks=9)
     assert stat(g, "aa_hit") == 2
 
@@ -310,37 +314,41 @@ def test_delay_is_bitwise_through_enemy_command(cmd):
     advance(h, b=(cmd, 0, 0))
     advance(g)
     for _ in range(6):
-        for a, b in zip(g.observe(0),h.observe(0)):
-            assert a.tobytes() == b.tobytes()
+        a, b = g.observe(0), h.observe(0)
+        for key in a:
+            assert a[key].tobytes() == b[key].tobytes(), key
         advance(g)
         advance(h)
-    assert any(a.tobytes() != b.tobytes() for a,b in zip(g.observe(0),h.observe(0)))
+    a, b = g.observe(0), h.observe(0)
+    assert any(a[key].tobytes() != b[key].tobytes() for key in a)
 
 
 def test_own_live_enemy_history_and_whole_episode_mirror():
     g = duel(800)
-    o, mask = g.observe(0)
+    o = g.observe(0)
     advance(g, (Cmd.MOVE, 3, 0), (Cmd.W, 0, 0), 3)
-    n, _ = g.observe(0)
-    m, _ = g.observe(0, mirror=True)
-    assert field(n,"enemy_cast") == field(o,"enemy_cast") == 0
+    n = g.observe(0)
+    m = g.observe(0, mirror=True)
+    assert field(n,"enemy_cast_cmd") == field(o,"enemy_cast_cmd") == 0
     assert field(n,"own_vy") != 0
     for name in ("own_vy", "center_y", "last_dy", "move_dy"):
         assert field(n,name) == -field(m,name)
     assert field(n,"distance") == field(m,"distance")
     advance(g, ticks=10)
-    assert field(g.observe(0)[0],"enemy_cast") == pytest.approx(Cmd.W/7)
+    assert field(g.observe(0),"enemy_cast_cmd") == Cmd.W
     advance(g, ticks=1)
-    assert field(g.observe(0)[0],"enemy_missile") == 1
+    o = g.observe(0)
+    active = o["entity_cats"][o["entity_mask"]]
+    assert [1, ENTITY_KINDS["projectile:aatrox_w"], 1] in active.tolist()
 
 
 def test_timeouts_kills_double_kills_and_boundary():
     for hp, expected in [((800,900),0), ((1000,800),1), ((800,800),.5)]:
         g = duel(850,hp,spec=load_spec(limit=1))
-        assert field(g.observe(0)[0],"time_left") == 1
+        assert field(g.observe(0),"time_left") == 1
         s = advance(g,ticks=30)
         assert s["done"] and not s["kill"] and s["score"] == expected
-        assert field(g.observe(0)[0],"time_left") == 0
+        assert field(g.observe(0),"time_left") == 0
     for hp, expected in [((800,1),1), ((1,800),0), ((1,1),.5)]:
         g = duel(230,hp)
         s = advance(g,(Cmd.ATTACK,0,0),(Cmd.ATTACK,0,0),ticks=9)
@@ -357,15 +365,17 @@ def test_batch_matches_duel_and_round_trips_exactly():
     a = np.zeros((70,2,3),dtype=np.int32)
     a[:,:,:] = (Cmd.W,0,0)
     for _ in range(3):
-        for batched, scalar in zip(g.observe(),h.observe(0)):
-            np.testing.assert_array_equal(batched[0,0],scalar)
+        batch_obs, scalar = g.observe(), h.observe(0)
+        for key in scalar:
+            np.testing.assert_array_equal(batch_obs[key][0, 0], scalar[key])
         g.advance(a)
         advance(h,(Cmd.W,0,0),(Cmd.W,0,0),ticks=2)
     restored = Batch(spec,70,12,2,True)
     restored.restore(g.state())
     for _ in range(8):
-        for x,y in zip(g.observe(),restored.observe()):
-            np.testing.assert_array_equal(x,y)
+        current, clone = g.observe(), restored.observe()
+        for key in current:
+            np.testing.assert_array_equal(current[key], clone[key])
         for x,y in zip(g.advance(a),restored.advance(a)):
             np.testing.assert_array_equal(x,y)
 
@@ -375,12 +385,12 @@ def test_checked_body_selection_attack_and_displacement_limits():
     p = g.snapshot()["players"][0]
     assert p["body"] == p["radius"] == 65
     assert p["select_radius"] == 135
-    assert p["aa_range"] == 355 and g.observe(0)[1][Cmd.ATTACK]
-    assert not duel(355.01).observe(0)[1][Cmd.ATTACK]
+    assert p["aa_range"] == 355 and g.observe(0)["legal_cmd"][Cmd.ATTACK]
+    assert not duel(355.01).observe(0)["legal_cmd"][Cmd.ATTACK]
     g = duel(305)
     advance(g,(Cmd.ATTACK,0,0),ticks=44)
     assert g.snapshot()["players"][0]["aa_range"] == 305
-    assert g.observe(0)[1][Cmd.ATTACK]
+    assert g.observe(0)["legal_cmd"][Cmd.ATTACK]
     active_r = advance(g,(Cmd.R,0,0),ticks=8)["players"][0]
     assert active_r["body"] == 68.25
     assert active_r["aa_range"] == 308.25
@@ -390,3 +400,77 @@ def test_checked_body_selection_attack_and_displacement_limits():
         g = duel(820)
         g.advance(((cmd,target,0),N),points=(True,False),ticks=12)
         assert g.snapshot()["players"][0]["pos"] == pytest.approx((expected,0))
+
+
+def test_structured_native_shapes_and_entity_capacity(tmp_path):
+    import os
+    import subprocess
+    from ataraxos.arena import OBS_SHAPES, ROOT
+
+    game = duel()
+    actor, critic = game.observe(0), game.observe_privileged(0)
+    assert critic.keys() - actor.keys() == {"privileged_feat", "belief_target", "belief_cast"}
+    for key, value in critic.items():
+        assert value.shape == OBS_SHAPES[key] and value.flags.c_contiguous
+        expected = (np.bool_ if key in ("entity_mask", "legal_cmd", "uses_dir", "uses_dist")
+                    else np.uint8 if key.endswith("_cats") or key == "belief_cast" else np.float32)
+        assert value.dtype == expected
+        assert np.isfinite(value).all()
+    for key in ("entity_mask", "entity_feat", "entity_cats"):
+        assert not actor[key].any()
+
+    exe = tmp_path / "native_observation"
+    subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-O1", "-I", str(ROOT/"cpp"),
+                    str(ROOT/"tests"/"native_observation.cpp"), str(ROOT/"cpp"/"arena.cpp"),
+                    "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+
+
+@pytest.mark.parametrize("slot", range(NUM_DISTS))
+def test_aatrox_e_and_flash_distance_bins(slot):
+    for cmd, expected, ticks in ((Cmd.E, 75 + slot * 56.25, 15), (Cmd.FLASH, 80 + slot * 80, 1)):
+        game = duel(900)
+        obs = game.observe(0)
+        assert obs["uses_dist"][cmd] and obs["uses_dir"][cmd]
+        frame = advance(game, (cmd, 0, slot), ticks=ticks)
+        assert frame["players"][0]["pos"] == pytest.approx((expected, 0))
+        assert field(game.observe(0), "last_dist") == pytest.approx(slot / (NUM_DISTS-1))
+
+
+@pytest.mark.parametrize("direction", range(NUM_DIRS))
+def test_32_directions_are_equally_spaced_and_mirror_consistent(direction):
+    phase = math.tau * direction / NUM_DIRS
+    mirrored = (NUM_DIRS-direction) % NUM_DIRS
+    first, second = duel(900), duel(900)
+    a = advance(first, (Cmd.FLASH, direction, 0))["players"][0]["pos"]
+    b = advance(second, (Cmd.FLASH, mirrored, 0))["players"][0]["pos"]
+    assert a == pytest.approx((80*math.cos(phase), 80*math.sin(phase)))
+    assert a == pytest.approx((b[0], -b[1]))
+    f = FIELDS["global_feat"]
+    ordinary = first.observe(0)["global_feat"]
+    reflected = second.observe(0, mirror=True)["global_feat"]
+    np.testing.assert_allclose(ordinary[[f["last_dx"],f["last_dy"]]],
+                               reflected[[f["last_dx"],f["last_dy"]]], atol=1e-7)
+
+
+def test_belief_targets_use_the_delayed_mirrored_basis():
+    game = duel(520)
+    original = np.asarray(game.snapshot()["players"][1]["pos"])
+    frame = advance(game, (Cmd.MOVE, NUM_DIRS//4, 0), (Cmd.MOVE, 3*NUM_DIRS//4, 0), ticks=5)
+    own, enemy = frame["players"]
+    delta = original - own["pos"]
+    x = delta / np.linalg.norm(delta)
+    y = np.array([-x[1], x[0]])
+    residual = (np.asarray(enemy["pos"]) - original) / 300
+    velocity = np.asarray(enemy["velocity"]) / load_spec()["stats"]["speed"]
+    instant = np.asarray(enemy["pos"]) - own["pos"]
+    instant /= np.linalg.norm(instant)
+    assert abs(instant @ y) > .04
+    for mirror in (False, True):
+        basis = np.stack((x, -y if mirror else y))
+        target = game.observe_privileged(0, mirror=mirror)
+        np.testing.assert_allclose(target["belief_target"], np.r_[basis @ residual, basis @ velocity], atol=2e-7)
+        assert target["belief_cast"][0] == Cmd.NOOP
+    advance(game, b=(Cmd.W, 0, 0))
+    assert game.observe_privileged(0)["belief_cast"][0] == Cmd.W
+    assert field(game.observe(0), "enemy_cast_cmd") == Cmd.NOOP

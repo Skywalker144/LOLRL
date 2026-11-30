@@ -18,12 +18,12 @@ from .evaluation import evaluate, replay, tactics
 from .learning import Recipe
 from .monitoring import render
 from .population import empirical
-from .trainer import Trainer
+from .trainer import CHECKPOINT_VERSION, Trainer
 
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--out", type=Path, default=Path("runs/mirror"))
+    p.add_argument("--out", type=Path, default=Path("runs/mirror-v4"))
     p.add_argument("--updates", type=int, default=1500)
     p.add_argument("--hours", type=float)
     p.add_argument("--device", default="cuda")
@@ -121,6 +121,8 @@ def run(args):
     if training.exists() and not (args.resume or auto_resumed):
         raise ValueError(f"Run already exists at {root}. Use --resume or --auto-resume, or choose a new directory.")
     data = torch.load(training,map_location="cpu",weights_only=True,mmap=True) if args.resume or auto_resumed else None
+    if data is not None and (data.get("version") != CHECKPOINT_VERSION or data.get("kind") != "mirror-training"):
+        raise ValueError(f"Training requires a v{CHECKPOINT_VERSION} training checkpoint")
     cfg,spec,seed = config(args,data)
     device = args.device
     panel_config = dict(pairs=args.eval_pairs, seed=args.eval_seed, temperature=args.eval_temperature)
@@ -155,7 +157,7 @@ def run(args):
         return elapsed + time.monotonic()-start
 
     def checkpoint():
-        save(training,trainer.state(compress_prefixes=True) |
+        save(training,trainer.state() |
              dict(elapsed=wall(),panel=panel_config,device=str(trainer.device)))
 
     def export_policy():

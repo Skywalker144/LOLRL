@@ -1,6 +1,6 @@
 import pytest
 
-from ataraxos.arena import Cmd, Duel, FIELDS, load_champion
+from ataraxos.arena import Cmd, Duel, FIELDS, NUM_DISTS, load_champion
 
 
 NOOP = (Cmd.NOOP, 0, 0)
@@ -59,7 +59,7 @@ def test_hwei_book_opens_while_moving_and_cancels_without_cost():
     assert circle["pos"] == pytest.approx((875, 0))
     assert circle["radius"] == 225
     assert circle["activate"] == pytest.approx(.4333, abs=1/30)
-    assert not game.observe(0)[1][Cmd.Q]
+    assert not game.observe(0)["legal_cmd"][Cmd.Q]
     hit, = impacts(steps(game, 33), "hwei_qw")
     assert hit["hit"]
 
@@ -70,7 +70,7 @@ def test_hwei_fear_signature_and_root_have_distinct_effects():
     feared = step(game, 16, first=(Cmd.Q, 0, 0))
     assert feared["players"][1]["fear"] > .8
     assert feared["players"][0]["mark_kind"] == "hwei_signature"
-    assert not game.observe_privileged(1)[1][Cmd.Q]
+    assert not game.observe_privileged(1)["legal_cmd"][Cmd.Q]
     step(game, first=(Cmd.Q, 0, 0))
     history = steps(game, 56, first=(Cmd.Q, 0, 0))
     assert history[0]["players"][1]["pos"][0] > feared["players"][1]["pos"][0]
@@ -84,7 +84,7 @@ def test_hwei_fear_signature_and_root_have_distinct_effects():
     history = steps(game, 51, first=(Cmd.W, 500, 0), points=(True, False))
     assert any(objects(frame, "hwei_ew") for frame in history)
     assert any(frame["players"][1]["root"] > 1 for frame in history)
-    mask = game.observe_privileged(1)[1]
+    mask = game.observe_privileged(1)["legal_cmd"]
     assert not mask[Cmd.MOVE] and not mask[Cmd.FLASH]
     assert mask[Cmd.ATTACK] and mask[Cmd.Q]
 
@@ -107,11 +107,11 @@ def test_hwei_w_tools_share_cooldown_and_support_movement_shield_or_mana():
     game = duel("hwei", 400)
     step(game, first=(Cmd.W, 0, 0))
     lights = step(game, first=(Cmd.E, 0, 0))["players"][0]
-    assert game.observe(0)[0][FIELDS["own_w_charges"]] > 0
+    assert game.observe(0)["fighter_feat"][0, FIELDS["fighter_feat"]["w_charges"]] > 0
     hit = step(game, 18, first=(Cmd.ATTACK, 0, 0))
     assert hit["players"][0]["resource"] > lights["resource"] + 40
     assert hit["players"][1]["hp"] < hit["players"][1]["hp_max"]
-    assert not game.observe(0)[1][Cmd.W]
+    assert not game.observe(0)["legal_cmd"][Cmd.W]
 
 
 def test_hwei_ultimate_follows_target_grows_and_detonates_once():
@@ -171,7 +171,7 @@ def test_hwei_ee_warns_before_biting_and_respects_rectangle_corners(target, dodg
 
 def test_syndra_moving_q_and_w_sphere_recast():
     game = duel("syndra", 700)
-    assert not game.observe(0)[1][Cmd.W]
+    assert not game.observe(0)["legal_cmd"][Cmd.W]
     before = step(game, first=(Cmd.MOVE, 0, 0))["players"][0]["pos"][0]
     q = step(game, first=(Cmd.Q, 160, 0), points=(True, False))
     sphere, = objects(q, "syndra_sphere")
@@ -183,10 +183,10 @@ def test_syndra_moving_q_and_w_sphere_recast():
     ready = step(game, 19, first=(Cmd.STOP, 0, 0), points=(True, False))
     sphere, = objects(ready, "syndra_sphere")
     assert sphere["stage"] == 0 and sphere["left"] > 5.9
-    assert game.observe(0)[1][Cmd.W]
+    assert game.observe(0)["legal_cmd"][Cmd.W]
     held = step(game, first=(Cmd.W, 0, 0))
     assert objects(held, "syndra_sphere")[0]["stage"] == 2
-    assert game.observe(0)[1][Cmd.W]
+    assert game.observe(0)["legal_cmd"][Cmd.W]
     history = steps(game, 26, first=(Cmd.W, 700, 0), points=(True, False))
     thrown, = impacts(history, "syndra_w")
     assert thrown["hit"]
@@ -199,7 +199,7 @@ def test_syndra_moving_q_and_w_sphere_recast():
 def test_syndra_e_sphere_stuns_past_cone_and_ultimate_caps_at_seven():
     game = duel("syndra", 900)
     step(game, 20, first=(Cmd.Q, 320, 0), points=(True, False))
-    assert not game.observe(0)[1][Cmd.R]
+    assert not game.observe(0)["legal_cmd"][Cmd.R]
     pushed = steps(game, 21, first=(Cmd.E, 0, 0))
     direct, = [hit for hit in impacts(pushed, "syndra_e") if hit["type"] == "skill_impact"]
     assert not direct["hit"]
@@ -283,12 +283,12 @@ def test_ekko_w_arms_before_entering_and_e_extends_attack_range():
     assert objects(distant, "ekko_w")[0]["pos"] == pytest.approx((750, 0))
 
     game = duel("ekko", 725)
-    assert not game.observe(0)[1][Cmd.ATTACK]
+    assert not game.observe(0)["legal_cmd"][Cmd.ATTACK]
     rolled = step(game, 10, first=(Cmd.E, 700, 0), points=(True, False))
     player = rolled["players"][0]
     assert player["pos"][0] == pytest.approx(325)
     assert player["aa_edge_range"] - player["body"] == 425
-    assert game.observe(0)[1][Cmd.ATTACK]
+    assert game.observe(0)["legal_cmd"][Cmd.ATTACK]
     landed = step(game, 12, first=(Cmd.ATTACK, 0, 0))
     assert landed["players"][0]["pos"][0] == pytest.approx(655)
     assert landed["players"][0]["aa_edge_range"] - landed["players"][0]["body"] == 125
@@ -357,3 +357,42 @@ def test_hwei_qw_isolated_ee_slow_decay_and_ww_instant_shield():
     step(ww_game, first=(Cmd.W, 0, 0))
     started = step(ww_game, first=(Cmd.W, 0, 0), points=(True, False))
     assert started["players"][0]["shield_all"] == pytest.approx(50)
+
+
+@pytest.mark.parametrize("slot", range(NUM_DISTS))
+def test_syndra_q_and_held_w_use_chosen_ground_distance(slot):
+    game = duel("syndra", 750, origin=-200)
+    game.advance(((Cmd.Q, 0, slot), (Cmd.NOOP, 0, 0)), ticks=19)
+    q = next(obj for obj in game.snapshot()["objects"] if obj["kind"] == "syndra_sphere")
+    origin = game.snapshot()["players"][0]["pos"][0]
+    assert q["pos"] == pytest.approx([origin + 800*slot/(NUM_DISTS-1), 0])
+    assert not game.observe(0)["uses_dir"][Cmd.W]
+    game.advance(((Cmd.W, 0, 0), (Cmd.NOOP, 0, 0)), ticks=1)
+    o = game.observe(0)
+    assert o["uses_dist"][Cmd.W] and o["uses_dir"][Cmd.W]
+    game.advance(((Cmd.W, 0, slot), (Cmd.NOOP, 0, 0)), ticks=1)
+    w = next(obj for obj in game.snapshot()["objects"] if obj["kind"] == "syndra_sphere")
+    assert w["pos"] == pytest.approx([origin + 950*slot/(NUM_DISTS-1), 0])
+
+
+@pytest.mark.parametrize("slot", (0, 2, 4))
+def test_hwei_ww_ground_distance_and_book_action_masks(slot):
+    game = duel("hwei", 750)
+    game.advance(((Cmd.W, 0, 0), (Cmd.NOOP, 0, 0)), ticks=1)
+    obs = game.observe(0)
+    assert obs["uses_dir"][Cmd.Q] and obs["uses_dir"][Cmd.W] and obs["uses_dist"][Cmd.W]
+    assert not obs["uses_dir"][Cmd.E] and not obs["uses_dir"][Cmd.R]
+    assert not obs["uses_dist"][Cmd.E] and not obs["uses_dist"][Cmd.R]
+    origin = game.snapshot()["players"][0]["pos"][0]
+    game.advance(((Cmd.W, 0, slot), (Cmd.NOOP, 0, 0)), ticks=1)
+    pool = next(obj for obj in game.snapshot()["objects"] if obj["kind"] == "hwei_ww")
+    assert pool["pos"] == pytest.approx([origin + 650*slot/(NUM_DISTS-1), 0])
+    assert game.observe(0)["uses_dir"][Cmd.R]
+
+
+@pytest.mark.parametrize("slot", range(NUM_DISTS))
+def test_ekko_e_uses_five_dash_lengths(slot):
+    game = duel("ekko", 900)
+    game.advance(((Cmd.E, 0, slot), NOOP), ticks=16)
+    player = game.snapshot()["players"][0]
+    assert player["pos"] == pytest.approx([325*(.4 + .15*slot), 0])

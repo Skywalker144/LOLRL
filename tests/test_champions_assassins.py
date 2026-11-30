@@ -2,7 +2,7 @@ import math
 
 import pytest
 
-from ataraxos.arena import Cmd, Duel, FIELDS, load_champion
+from ataraxos.arena import Cmd, Duel, ENTITY_KINDS, FIELDS, NUM_DIRS, NUM_DISTS, load_champion
 
 
 NOOP = (Cmd.NOOP, 0, 0)
@@ -65,13 +65,13 @@ def test_akali_smoke_loses_direct_targeting_and_hides_actual_position():
     moving = advance(game, 24, first=(Cmd.MOVE, 0, 175))[-1]
     assert moving["players"][0]["pos"] == pytest.approx([0, 175])
 
-    standard, actions = game.observe(1)
-    privileged, real_actions = game.observe_privileged(1)
-    assert standard[FIELDS["enemy_visible"]] == 0
-    assert privileged[FIELDS["enemy_visible"]] == 1
-    assert standard[FIELDS["distance"]] == pytest.approx(.2)
-    assert privileged[FIELDS["distance"]] == pytest.approx((200**2 + 175**2)**.5/1000)
-    assert not actions[Cmd.ATTACK] and not real_actions[Cmd.ATTACK]
+    standard = game.observe(1)
+    privileged = game.observe_privileged(1)
+    assert standard["fighter_cats"][1, FIELDS["fighter_cats"]["visible"]] == 0
+    assert privileged["fighter_cats"][1, FIELDS["fighter_cats"]["visible"]] == 1
+    assert standard["global_feat"][FIELDS["global_feat"]["distance"]] == pytest.approx(.2)
+    assert privileged["global_feat"][FIELDS["global_feat"]["distance"]] == pytest.approx((200**2 + 175**2)**.5/1000)
+    assert not standard["legal_cmd"][Cmd.ATTACK] and not privileged["legal_cmd"][Cmd.ATTACK]
 
     history = advance(game, 21, second=(Cmd.Q, 0, 175))
     assert history[-1]["players"][0]["hp"] < moving["players"][0]["hp"]
@@ -98,7 +98,8 @@ def test_akali_mark_backflip_and_followup_dash():
     assert hit["players"][0]["pos"][0] == pytest.approx(-400)
     assert hit["players"][0]["mark_kind"] == "akali_e"
     assert hit["players"][0]["mark_left"] > 2
-    assert game.observe(0)[1][Cmd.E]
+    observed = game.observe(0)
+    assert observed["legal_cmd"][Cmd.E] and not observed["uses_dir"][Cmd.E]
     follow = advance(game, 26, first=(Cmd.E, 420, 0), second=(Cmd.MOVE, 420, 400))
     impact, = events(follow, "akali_e")
     assert impact["hit"] and impact["stage"] == 2
@@ -138,7 +139,7 @@ def test_akali_ultimate_dashes_on_both_casts_and_uses_missing_health():
     mitigation = 100 / (100 + ahri_stat("mr"))
     assert ahri_damage(first, "akali_r") == pytest.approx(110 * mitigation)
     advance(game, 70)
-    assert game.observe(0)[1][Cmd.R]
+    assert game.observe(0)["legal_cmd"][Cmd.R]
     before = game.snapshot()
     second = advance(game, 14, first=(Cmd.R, 500, 0))
     assert second[0]["players"][0]["dash"]
@@ -150,29 +151,29 @@ def test_concealment_immediately_masks_an_attached_effect_and_targeting():
     game = duel("hwei", 500, opponent="akali")
     attached = advance(game, 30, first=(Cmd.R, 500, 0))[-1]
     assert objects(attached, "hwei_r")
-    assert game.observe(0)[1][Cmd.ATTACK]
+    assert game.observe(0)["legal_cmd"][Cmd.ATTACK]
     advance(game, second=(Cmd.MOVE, 500, 180))
     hidden = advance(game, second=(Cmd.W, 500, 0))[-1]
     assert not hidden["players"][1]["visible"] and objects(hidden, "hwei_r")
 
-    actual, _ = game.observe_privileged(0)
-    delayed, legal = game.observe(0)
-    assert actual[FIELDS["enemy_visible"]] == 1
-    assert actual[FIELDS["own_world_object_0_kind"]] > 0
-    assert delayed[FIELDS["enemy_visible"]] == 0
-    assert delayed[FIELDS["own_world_object_0_kind"]] == 0
-    assert not legal[Cmd.ATTACK]
+    actual = game.observe_privileged(0)
+    delayed = game.observe(0)
+    assert actual["fighter_cats"][1, FIELDS["fighter_cats"]["visible"]] == 1
+    assert ENTITY_KINDS["world_object:hwei_r"] in actual["entity_cats"][:, 1]
+    assert delayed["fighter_cats"][1, FIELDS["fighter_cats"]["visible"]] == 0
+    assert ENTITY_KINDS["world_object:hwei_r"] not in delayed["entity_cats"][:, 1]
+    assert not game.observe(0)["legal_cmd"][Cmd.ATTACK]
 
 
 @pytest.mark.parametrize("opponent", ("ekko", "zed"))
 def test_ultimate_untargetability_immediately_masks_direct_attacks(opponent):
     game = duel("hwei", 230, opponent=opponent)
-    assert game.observe(0)[1][Cmd.ATTACK]
+    assert game.observe(0)["legal_cmd"][Cmd.ATTACK]
     phased = advance(game, second=(Cmd.R, 0, 0))[-1]
     assert phased["players"][1]["untargetable"] > 0
-    observed, legal = game.observe(0)
-    assert observed[FIELDS["enemy_visible"]] == 1
-    assert not legal[Cmd.ATTACK]
+    observed = game.observe(0)
+    assert observed["fighter_cats"][1, FIELDS["fighter_cats"]["visible"]] == 1
+    assert not game.observe(0)["legal_cmd"][Cmd.ATTACK]
 
 
 def test_irelia_blades_stun_mark_then_q_resets():
@@ -181,9 +182,9 @@ def test_irelia_blades_stun_mark_then_q_resets():
     blade, = objects(one, "irelia_blade")
     assert blade["pos"] == pytest.approx([430, -100])
     assert blade["left"] > 3.4
-    assert not game.observe(0)[1][Cmd.E]
+    assert not game.observe(0)["legal_cmd"][Cmd.E]
     advance(game, 5)
-    assert game.observe(0)[1][Cmd.E]
+    assert game.observe(0)["legal_cmd"][Cmd.E]
     advance(game, first=(Cmd.MOVE, 0, 100))
     second = advance(game, 11, first=(Cmd.E, 430, 100))
     assert second[0]["players"][0]["cast"] == Cmd.NOOP
@@ -216,7 +217,7 @@ def test_irelia_q_lands_at_the_moving_target():
 @pytest.mark.parametrize(("champion", "kind"), (("hwei", "hwei_r"), ("irelia", "irelia_r")))
 def test_projectile_ultimate_aims_forward_after_disengaging(champion, kind):
     game = duel(champion, 500)
-    game.advance(((Cmd.MOVE, 8, 0), NOOP), ticks=1)
+    game.advance(((Cmd.MOVE, NUM_DIRS//2, 0), NOOP), ticks=1)
     assert game.snapshot()["players"][0]["pos"][0] < 0
     game.advance(((Cmd.R, 0, 0), NOOP), ticks=1)
     assert any(event["hit"] for event in events(advance(game, 40), kind))
@@ -235,8 +236,8 @@ def test_irelia_channel_ignores_charm_and_reduces_magic_damage():
     assert plain["charm"] > 0 and charging["charm"] == 0
     assert 1000 - charging["hp"] == pytest.approx(.75*(1000 - plain["hp"]), abs=.6)
     assert charging["channel"] > .7
-    assert not game.observe(0)[1][Cmd.MOVE]
-    assert game.observe(0)[1][Cmd.W]
+    assert not game.observe(0)["legal_cmd"][Cmd.MOVE]
+    assert game.observe(0)["legal_cmd"][Cmd.W]
     assert advance(game, 3, first=(Cmd.W, 390, 0))[-1]["players"][0]["channel"] == 0
 
 
@@ -292,20 +293,20 @@ def test_talon_w_fan_projectiles_wait_then_return_at_patch_speed():
 
 def test_talon_wall_and_ultimate_are_stateful():
     game = duel("talon", -700, origin=790)
-    assert game.observe(0)[1][Cmd.E]
+    assert game.observe(0)["legal_cmd"][Cmd.E]
     dash = advance(game, 42, first=(Cmd.E, 400, 0))[-1]
     assert dash["players"][0]["pos"][0] == pytest.approx(340)
-    assert not game.observe(0)[1][Cmd.E]
+    assert not game.observe(0)["legal_cmd"][Cmd.E]
     blades = advance(game, first=(Cmd.R, 390, 0))[-1]
     assert not blades["players"][0]["visible"]
     assert objects(blades, "talon_blades")[0]["radius"] == 550
-    assert not game.observe(0)[1][Cmd.R]
+    assert not game.observe(0)["legal_cmd"][Cmd.R]
     advance(game, 30)
-    assert game.observe(0)[1][Cmd.R]
+    assert game.observe(0)["legal_cmd"][Cmd.R]
     recall = advance(game, 8, first=(Cmd.R, 390, 0))[-1]
     assert recall["players"][0]["visible"]
     assert recall["players"][0]["stacks"] == 2
-    assert not game.observe(0)[1][Cmd.R]
+    assert not game.observe(0)["legal_cmd"][Cmd.R]
 
 
 def test_talon_ultimate_return_sweeps_from_the_cast_origin():
@@ -326,7 +327,9 @@ def test_zed_echoes_aim_and_mark_then_swaps_and_detonates():
     assert shadow["pos"] == pytest.approx([2500 / 30, 0])
     assert shadow["to"] == pytest.approx([325, 0])
     assert shadow["left"] == pytest.approx(5.25 - 1/30)
-    assert not game.observe(0)[1][Cmd.W]
+    observed = game.observe(0)
+    assert not observed["legal_cmd"][Cmd.W]
+    assert not observed["uses_dir"][Cmd.W] and not observed["uses_dist"][Cmd.W]
     blades = advance(game, 22, first=(Cmd.Q, 505, 0))
     assert len(events(blades, "zed_q")) == 2
     assert blades[-1]["players"][0]["resource"] > placed["players"][0]["resource"] - 30
@@ -341,14 +344,14 @@ def test_zed_echoes_aim_and_mark_then_swaps_and_detonates():
     assert objects(appears, "zed_shadow_r")[0]["left"] == pytest.approx(9.0 - 30/30)
     slash = advance(game, 2, first=(Cmd.E, 505, 0))[-1]
     assert slash["players"][0]["mark_damage"] == pytest.approx(70)
-    assert not game.observe(0)[1][Cmd.R]
+    assert not game.observe(0)["legal_cmd"][Cmd.R]
     locked = advance(game, first=(Cmd.R, 505, 0))[-1]
     assert locked["players"][0]["pos"][0] > 505
     advance(game, emergence["tick"] + 14 - locked["tick"])
-    assert not game.observe(0)[1][Cmd.R]
+    assert not game.observe(0)["legal_cmd"][Cmd.R]
     unlocked = advance(game)[-1]
     assert unlocked["t"] - emergence["t"] == pytest.approx(.5)
-    assert game.observe(0)[1][Cmd.R]
+    assert game.observe(0)["legal_cmd"][Cmd.R]
     reversed_swap = advance(game, first=(Cmd.R, 505, 0))[-1]
     assert reversed_swap["players"][0]["pos"] == pytest.approx([325, 0])
     expired = [reversed_swap] + advance(game, 92)
@@ -391,3 +394,43 @@ def test_talon_melee_q_edge_range_and_w_900_reach():
     ranged_w = duel("talon", 920)  # center blade reaches 900 + 65 body = 965
     w_trail = advance(ranged_w, 18, first=(Cmd.W, 920, 0))
     assert events(w_trail, "talon_w")
+
+
+@pytest.mark.parametrize("slot", range(NUM_DISTS))
+def test_smoke_and_shadow_distance_bins(slot):
+    for champion, cast, kind, expected in (
+        ("akali", Cmd.W, "akali_smoke", 350*slot/(NUM_DISTS-1)),
+        ("zed", Cmd.W, "zed_shadow_w", 325 + 325*slot/(NUM_DISTS-1)),
+    ):
+        game = duel(champion, 850)
+        assert game.observe(0)["uses_dist"][cast]
+        game.advance(((cast, 0, slot), NOOP), ticks=1)
+        entity, = objects(game.snapshot(), kind)
+        location = entity["to"] if champion == "zed" else entity["pos"]
+        assert location == pytest.approx([expected, 0])
+
+
+def test_akali_r2_zero_direction_does_not_follow_last_move():
+    game = duel("akali", 500)
+    assert not game.observe(0)["uses_dir"][Cmd.R]
+    advance(game, 90, first=(Cmd.R, 500, 0))
+    observed = game.observe(0)
+    assert observed["legal_cmd"][Cmd.R] and observed["uses_dir"][Cmd.R]
+    game.advance(((Cmd.MOVE, NUM_DIRS//2, 0), NOOP), ticks=1)
+    before = game.snapshot()["players"][0]["pos"][0]
+    game.advance(((Cmd.R, 0, 0), NOOP), ticks=1)
+    assert game.snapshot()["players"][0]["pos"][0] < before
+
+
+@pytest.mark.parametrize("slot,fraction", tuple(enumerate((.15, .35, .55, .78, 1.))))
+def test_irelia_e_uses_the_distance_bins_on_both_casts(slot, fraction):
+    game = duel("irelia", 850)
+    assert game.observe(0)["uses_dist"][Cmd.E]
+    game.advance(((Cmd.E, 0, slot), NOOP), ticks=6)
+    first, = objects(game.snapshot(), "irelia_blade")
+    assert first["pos"] == pytest.approx([775*fraction,0])
+    obs = game.observe(0)
+    assert obs["legal_cmd"][Cmd.E] and obs["uses_dist"][Cmd.E]
+    game.advance(((Cmd.E, NUM_DIRS//4, slot), NOOP), ticks=1)
+    followup, = objects(game.snapshot(), "irelia_blade")
+    assert followup["to"] == pytest.approx([0,775*fraction])

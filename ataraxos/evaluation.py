@@ -6,13 +6,13 @@ from contextlib import nullcontext
 import numpy as np
 import torch
 
-from .arena import Batch, CHAMPIONS, Duel, FIELDS, METRICS, POLICY_PREFIX_SIZES, spec_champions
+from .arena import (Batch, CHAMPIONS, Duel, FIELDS, METRICS, NUM_CMDS, entity_limit,
+                    select_obs, spec_champions, trim_entities)
 from .bots import BOTS, actions
-from .policy import Factorized, Policy, logs, reset_hidden
+from .policy import Policy, chosen, command_row, logs, reset_hidden, tensor_obs
 from .trainer import CHECKPOINT_VERSION
 
 INDEX = {name: i for i, name in enumerate(METRICS)}
-CHAMPION_SLOTS = np.asarray([FIELDS[f"own_champion_{name}"] for name in CHAMPIONS], dtype=np.int64)
 NOOP = (0, 0, 0)
 
 
@@ -83,16 +83,12 @@ def amp(device, enabled):
 
 
 def load_model(data, device):
-    if data.get("version") not in {1, 2, CHECKPOINT_VERSION} or data.get("kind") not in ("mirror-policy", "mirror-training"):
+    if data.get("version") != CHECKPOINT_VERSION or data.get("kind") not in ("mirror-policy", "mirror-training"):
         raise ValueError("Unsupported model file")
     cfg = data["config"]
-    weights = data["ema"]
-    obs_size = weights["encoder.0.weight"].shape[1]
-    if obs_size not in POLICY_PREFIX_SIZES or data.get("obs_size", obs_size) != obs_size:
-        raise ValueError("Unsupported policy observation layout")
     model = Policy(cfg["width"], cfg["layers"], cfg["auxiliary_weight"] > 0,
-                   cfg["aim_bias"], obs_size=obs_size).to(device)
-    model.load_state_dict(weights)
+                   cfg["aim_bias"], cfg["entity_dim"]).to(device)
+    model.load_state_dict(data["ema"])
     return model.eval().requires_grad_(False)
 
 
@@ -104,10 +100,9 @@ def paired_openings(spec, pairs, rng, threads):
     candidates = rng.integers(0, 2**32, size=max(24*len(names), pairs), dtype=np.uint64)
     probe = Batch(spec, len(candidates), threads=threads, mirror=False)
     probe.seeds(candidates.tolist())
-    obs, _ = probe.observe()
-    fields = [FIELDS[f"own_champion_{name}"] for name in names]
-    rosters = (obs[..., fields] > .5).any(axis=1)
-    unseen = np.ones(len(fields), dtype=bool)
+    ids = probe.observe()["fighter_cats"][..., 0, FIELDS["fighter_cats"]["champion_id"]]
+    rosters = (ids[..., None] == [CHAMPIONS.index(name) for name in names]).any(axis=1)
+    unseen = np.ones(len(names), dtype=bool)
     selected = []
     for _ in range(pairs):
         gain = (rosters & unseen).sum(axis=1)
@@ -132,7 +127,7 @@ def evaluate(model, history, ratings, spec, *, pairs, seed, device, threads=4, t
     batch.seeds(group_seeds.tolist())
     arena = (spec if isinstance(spec, dict) else spec[0])["arena"]
     dev = torch.device(device)
-    factor = Factorized(dev)
+    entity_count = entity_limit(spec)
     gen = torch.Generator(device=dev).manual_seed(seed)
     h = model.initial(size, dev)
     history_state = {key: net.initial(len(seeds), dev) for key, net in history.items()}
@@ -146,22 +141,23 @@ def evaluate(model, history, ratings, spec, *, pairs, seed, device, threads=4, t
     turn = 0
     ema_champions = None
     while not completed.all():
-        o, m = batch.observe()
+        native = trim_entities(batch.observe(), entity_count)
         if ema_champions is None:
-            ema_champions = o[seat_rows, pair_seats][:, CHAMPION_SLOTS].argmax(axis=1)
-        obs = torch.as_tensor(o, device=dev)
-        legal = torch.as_tensor(m, device=dev)
+            ema_champions = native["fighter_cats"][seat_rows, pair_seats, 0, FIELDS["fighter_cats"]["champion_id"]]
+        obs = tensor_obs(native, dev)
         with amp(dev, bf16):
-            p, _, _, h = model(obs[rows, side][None], h)
-            cmd[seat_rows, pair_seats] = factor.sample(p[0], legal[rows, side], gen, temperature).cpu().numpy()
+            action, _, _, h = model.act(select_obs(obs, (None, rows, side)), h, gen, temperature)
+            cmd[seat_rows, pair_seats] = action[0].cpu().numpy()
             for i, name in enumerate(opponents):
                 idx = slice(i*len(seeds), (i+1)*len(seeds))
                 if name in BOTS:
-                    bot = actions(name, o[seat_rows[idx], 1-pair_seats[idx]],
-                                  m[seat_rows[idx], 1-pair_seats[idx]], seeds, turn, arena["radius"])
+                    bot = actions(name, select_obs(native, (seat_rows[idx], 1-pair_seats[idx])),
+                                  seeds, turn, arena["radius"])
                 else:
-                    q, _, _, history_state[name] = history[name](obs[rows[idx], 1-side[idx]][None], history_state[name])
-                    bot = factor.sample(q[0], legal[rows[idx], 1-side[idx]], gen, temperature).cpu().numpy()
+                    rival_obs = select_obs(obs, (None, rows[idx], 1-side[idx]))
+                    action, _, _, history_state[name] = history[name].act(
+                        rival_obs, history_state[name], gen, temperature)
+                    bot = action[0].cpu().numpy()
                 cmd[seat_rows[idx], 1-pair_seats[idx]] = bot
         done, result, data = batch.advance(cmd)
         finished = done & ~completed
@@ -207,23 +203,24 @@ class Pilot:
     def __init__(self, model, device, seed, temperature=.7, bf16=True):
         self.device = torch.device(device)
         self.network = model
-        self.factor = Factorized(self.device)
         self.hidden = model.initial(1, self.device)
         self.temperature = temperature
         self.bf16 = bf16
         self.gen = torch.Generator(device=self.device).manual_seed(seed)
 
     @torch.inference_mode()
-    def command(self, obs, legal):
-        o = torch.as_tensor(obs, device=self.device)[None, None]
-        m = torch.as_tensor(legal, device=self.device)[None]
+    def command(self, obs):
+        o = select_obs(tensor_obs(obs, self.device), (None, None))
         with amp(self.device, self.bf16):
-            l, v, _, self.hidden = self.network(o, self.hidden)
-        scaled = l[0] / self.temperature if self.temperature else l[0]
-        distributions = [x.exp()[0].cpu().tolist() for x in logs(scaled, m)]
-        a = self.factor.sample(l[0], m, self.gen, self.temperature)[0].tolist()
-        return a, dict(win=float(v[0, 0].sigmoid().item()), action=a, cmd=distributions[0],
-                       dir=distributions[1], dist=distributions[2])
+            action, logits, value, self.hidden = self.network.act(o, self.hidden, self.gen, self.temperature)
+        cmd = action[..., 0]
+        dist = logs(logits if not self.temperature else type(logits)(*(x / self.temperature for x in logits)),
+                    o["legal_cmd"])
+        direction = command_row(dist.direction, cmd)
+        a = action[0, 0].tolist()
+        return a, dict(win=float(value[0, 0].sigmoid().item()), action=a, cmd=dist.cmd[0, 0].exp().tolist(),
+                       dir=direction[0, 0].exp().tolist() if chosen(o["uses_dir"], cmd).item() else None,
+                       dist=dist.distance[0, 0].exp().tolist() if chosen(o["uses_dist"], cmd).item() else None)
 
 
 def replay(model, spec, *, seed, device, opponent=None, temperature=.7, bf16=True):
@@ -238,15 +235,16 @@ def replay(model, spec, *, seed, device, opponent=None, temperature=.7, bf16=Tru
     frames = [game.snapshot()]
     a = roster[0]["arena"]
     turn = 0
+    entity_count = entity_limit(roster)
     while not frames[-1]["done"]:
-        o, m = game.observe(0)
-        x, px = first.command(o, m)
-        o, m = game.observe(1)
+        o = trim_entities(game.observe(0), entity_count)
+        x, px = first.command(o)
+        o = trim_entities(game.observe(1), entity_count)
         if opponent:
-            y = actions(opponent, o, m, [seed], turn, a["radius"])[0].tolist()
-            py = {"action": y, "cmd": [int(y[0] == i) for i in range(8)], "dir": None, "dist": None, "win": None}
+            y = actions(opponent, o, [seed], turn, a["radius"])[0].tolist()
+            py = {"action": y, "cmd": [int(y[0] == i) for i in range(NUM_CMDS)], "dir": None, "dist": None, "win": None}
         else:
-            y, py = second.command(o, m)
+            y, py = second.command(o)
         game.advance((x,y), ticks=1)
         for j in range(a["decision_ticks"]):
             if j:

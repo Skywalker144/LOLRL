@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from ataraxos import _arena
-from ataraxos.arena import Batch, CHAMPIONS, Cmd, Duel, FIELDS, OBS_SIZE, load_champion
+from ataraxos.arena import Batch, CHAMPIONS, Cmd, Duel, FIELDS, NUM_DIRS, OBS_SHAPES, load_champion
 
 
 NOOP = (Cmd.NOOP, 0, 0)
@@ -99,9 +99,9 @@ def test_darius_auto_reset_pull_bloodrage_and_true_hit():
     assert pulled["players"][1]["pos"][0] < 180
     initial_ad = pulled["players"][0]["ad"]
     tick(game, 10, first=action(Cmd.ATTACK))
-    assert not game.observe(0)[1][Cmd.ATTACK]
+    assert not game.observe(0)["legal_cmd"][Cmd.ATTACK]
     tick(game, first=action(Cmd.W))
-    assert game.observe(0)[1][Cmd.ATTACK]
+    assert game.observe(0)["legal_cmd"][Cmd.ATTACK]
     cycle = math.ceil(30/pulled["players"][0]["attack_speed"])
     streak = list(frames(game, cycle, action(Cmd.ATTACK)))
     for _ in range(2):
@@ -190,7 +190,7 @@ def test_renekton_second_dash_spends_fury_and_shreds_armor():
     frames_to_land = math.ceil(30*spell["range"]/spell["speed"])
     first = tick(game, frames_to_land, first=action(Cmd.E, 0, 1))
     assert first["players"][0]["e_recast"] > 3
-    assert game.observe(0)[1][Cmd.E]
+    assert game.observe(0)["legal_cmd"][Cmd.E]
     second = list(frames(game, frames_to_land, action(Cmd.E, 0, 1)))
     assert events(second, "armor_shred")[0]["amount"] == .25
     assert second[-1]["players"][1]["armor_shred"] > 3
@@ -244,13 +244,13 @@ def test_camille_adaptive_shield_and_charged_q2(enemy, shield):
 
 def test_camille_wall_intersection_then_wall_jump():
     game = scenario("camille", "darius", positions=((-700, 0), (-240, 0)))
-    line = tick(game, first=action(Cmd.E, 8))["zones"][0]
+    line = tick(game, first=action(Cmd.E, NUM_DIRS//2))["zones"][0]
     assert line["kind"] == "camille_hook"
     assert line["to"] == pytest.approx((-1000, 0), abs=1e-8)
     wall = tick(game, 5)["players"][0]
     assert wall["pos"] == pytest.approx((-935, 0), abs=1e-8)
     assert wall["wall_hang"] > 0
-    assert not game.observe_privileged(0)[1][Cmd.MOVE]
+    assert not game.observe_privileged(0)["legal_cmd"][Cmd.MOVE]
     leap = list(frames(game, 24, action(Cmd.E)))
     assert events(leap, "stun")[0]["amount"] == .75
     assert leap[-1]["players"][0]["wall_hang"] == 0
@@ -259,7 +259,7 @@ def test_camille_wall_intersection_then_wall_jump():
 def test_camille_mobile_sweep_applies_an_outer_only_slow_and_heal():
     outer = scenario("camille", "ahri", 550, hp=(700, 5000))
     tick(outer, first=action(Cmd.W))
-    assert outer.observe(0)[1][Cmd.MOVE]
+    assert outer.observe(0)["legal_cmd"][Cmd.MOVE]
     assert tick(outer, 5, first=action(Cmd.MOVE))["players"][0]["pos"][0] > 0
     outer.advance(((Cmd.STOP, 0, 0), NOOP), points=(True, False), ticks=32)
     edge = outer.snapshot()
@@ -276,7 +276,7 @@ def test_camille_untargetable_leap_and_hexagonal_cage():
     game = scenario("camille", "ahri", 350)
     tick(game, first=action(Cmd.R), second=action(Cmd.ATTACK))
     assert game.snapshot()["players"][0]["untargetable"] > 0
-    assert not game.observe_privileged(1)[1][Cmd.ATTACK]
+    assert not game.observe_privileged(1)["legal_cmd"][Cmd.ATTACK]
     landing = tick(game, 17)
     assert landing["players"][0]["hp"] == landing["players"][0]["hp_max"]
     cage = next(z for z in landing["zones"] if z["kind"] == "camille_cage")
@@ -338,19 +338,19 @@ def test_ahri_ranged_auto_charm_and_three_dash_charges():
     assert tick(game, 12)["players"][1]["hp"] < fire["players"][1]["hp"]
     charmed = next(frame for frame in frames(game, 25, action(Cmd.E)) if events([frame], "charm"))
     assert charmed["players"][1]["charm"] == pytest.approx(1.2)
-    assert not game.observe(1)[1][Cmd.FLASH]
+    assert not game.observe(1)["legal_cmd"][Cmd.FLASH]
     after = tick(game, second=action(Cmd.FLASH, 8, 1))
     assert after["players"][1]["pos"][0] < charmed["players"][1]["pos"][0]
     assert not after["players"][1]["flash_used"]
 
     game = scenario("ahri", "darius", 500)
     assert tick(game, first=action(Cmd.R, 8))["players"][0]["r_charges"] == 2
-    assert not game.observe(0)[1][Cmd.R]
+    assert not game.observe(0)["legal_cmd"][Cmd.R]
     tick(game, 29)
     assert tick(game, first=action(Cmd.R, 4))["players"][0]["r_charges"] == 1
     tick(game, 29)
     assert tick(game, first=action(Cmd.R, 12))["players"][0]["r_charges"] == 0
-    assert not game.observe(0)[1][Cmd.R]
+    assert not game.observe(0)["legal_cmd"][Cmd.R]
 
 
 def test_ahri_orbiting_spirits_acquire_targets_and_mana_regenerates():
@@ -382,7 +382,7 @@ def test_ahri_fox_fire_extends_acquisition_after_a_landed_auto():
 
 def test_jayce_independent_cooldowns_gate_and_hammer_knockback():
     game = scenario("jayce", "ahri", positions=((-450, 0), (470, 0)))
-    gate = tick(game, first=action(Cmd.E))["zones"][0]
+    gate = tick(game, first=action(Cmd.E, 0, 2))["zones"][0]
     assert gate["kind"] == "jayce_gate"
     assert gate["pos"] == (-125.0, 0)
     flight = list(frames(game, 31, action(Cmd.Q)))
@@ -447,37 +447,41 @@ def test_batch_cross_champion_sampler_symmetry_and_privileged_delay():
     pair = (specs[4], specs[5])
     fixed = Batch(pair, 1, seed=21, mirror=False, swap=False)
     mirrored = Batch(pair[::-1], 1, seed=21, mirror=False, swap=False)
-    obs, _ = fixed.observe()
-    swapped, _ = mirrored.observe()
-    assert obs.shape == (1, 2, OBS_SIZE)
-    np.testing.assert_array_equal(obs[0, 0], swapped[0, 1])
-    np.testing.assert_array_equal(obs[0, 1], swapped[0, 0])
+    obs, swapped = fixed.observe(), mirrored.observe()
+    for key, array in obs.items():
+        assert array.shape == (1, 2, *OBS_SHAPES[key])
+        np.testing.assert_array_equal(array[:, 0], swapped[key][:, 1])
+        np.testing.assert_array_equal(array[:, 1], swapped[key][:, 0])
     both = np.array([[NOOP, action(Cmd.Q)]], dtype=np.int32)
     fixed.advance(both)
     mirrored.advance(both[:, ::-1].copy())
-    actor, _ = fixed.observe()
-    critic, _ = fixed.observe_privileged()
-    assert actor[0, 0, FIELDS["enemy_cast"]] == 0
-    assert critic[0, 0, FIELDS["enemy_cast"]] == pytest.approx(Cmd.Q/7)
-    assert critic[0, 0, FIELDS["enemy_age"]] == 0
-    assert actor[0, 0, FIELDS["enemy_age"]] > 0
-    np.testing.assert_array_equal(critic[:, 0], mirrored.observe_privileged()[0][:, 1])
+    actor, critic = fixed.observe(), fixed.observe_privileged()
+    cast = FIELDS["fighter_cats"]["cast_cmd"]
+    age = FIELDS["global_feat"]["enemy_age"]
+    assert actor["fighter_cats"][0, 0, 1, cast] == Cmd.NOOP
+    assert critic["fighter_cats"][0, 0, 1, cast] == Cmd.Q
+    assert critic["global_feat"][0, 0, age] == 0
+    assert actor["global_feat"][0, 0, age] > 0
+    swapped = mirrored.observe_privileged()
+    for key in critic:
+        np.testing.assert_array_equal(critic[key][:, 0], swapped[key][:, 1])
 
     group = Batch(specs, 64, seed=612, threads=2)
-    fields = [FIELDS[f"own_champion_{name}"] for name in CHAMPIONS]
-    assignments = group.observe()[0][:, :, fields]
-    np.testing.assert_array_equal(assignments.sum(axis=-1), 1.)
-    assert assignments.reshape(-1, len(CHAMPIONS)).any(axis=0).all()
-    assert any(np.array_equal(row[0], row[1]) for row in assignments)
+    assignments = group.observe()["fighter_cats"][..., 0, FIELDS["fighter_cats"]["champion_id"]]
+    assert set(assignments.ravel()) == set(range(len(CHAMPIONS)))
+    assert (assignments[:, 0] == assignments[:, 1]).any()
     group.advance(np.zeros((64, 2, 3), dtype=np.int32))
     restored = Batch(specs, 64, seed=14, threads=2)
     restored.restore(group.state())
-    np.testing.assert_array_equal(group.observe_privileged()[0], restored.observe_privileged()[0])
+    for privileged in (False, True):
+        current = group.observe_privileged() if privileged else group.observe()
+        clone = restored.observe_privileged() if privileged else restored.observe()
+        for key in current:
+            np.testing.assert_array_equal(current[key], clone[key])
     for _ in range(8):
         inputs = np.broadcast_to(action(Cmd.Q), (64, 2, 3)).astype(np.int32)
         for before, after in zip(group.advance(inputs), restored.advance(inputs)):
             np.testing.assert_array_equal(before, after)
-    np.testing.assert_array_equal(group.observe()[0], restored.observe()[0])
 
 
 def test_aa_leash_and_uncancellable_windups():
@@ -527,10 +531,10 @@ def test_aatrox_passive_uses_target_max_hp():
 def test_jayce_hammer_e_roots_and_locks_q():
     game = scenario("jayce", "ahri", 365)  # edge distance = 365 - 65 - 65 = 235 <= 240
     tick(game, first=action(Cmd.R))
-    assert game.observe(0)[1][Cmd.E]
+    assert game.observe(0)["legal_cmd"][Cmd.E]
     casting = tick(game, 2, first=action(Cmd.E))
     assert casting["players"][1]["root"] > 0
-    assert not game.observe(1)[1][Cmd.MOVE]
+    assert not game.observe(1)["legal_cmd"][Cmd.MOVE]
     landed = tick(game, 10)
     assert landed["players"][0]["q_cd"] == pytest.approx(0.4 - 4/30, abs=1/30)
     assert landed["players"][0]["alt_cds"]["q"] == pytest.approx(0.4 - 4/30, abs=1/30)
@@ -549,4 +553,36 @@ def test_renekton_w_quick_windup_15x_empowered_and_r_cancel():
     assert len(events(strike, "aa_hit")) == 3
     assert strike[-1]["players"][0]["resource"] < before["players"][0]["resource"] - 40
     # During 0.325s post-W self-lock, MOVE is blocked until R or lock expiry.
-    assert not game.observe(0)[1][Cmd.MOVE]
+    assert not game.observe(0)["legal_cmd"][Cmd.MOVE]
+
+
+@pytest.mark.parametrize("name,direction,distance", [
+    ("aatrox", "qwe", "e"), ("darius", "e", ""), ("renekton", "e", ""), ("camille", "we", ""),
+    ("ahri", "qer", ""), ("jayce", "qe", "e"), ("akali", "qwe", "w"), ("hwei", "r", ""),
+    ("syndra", "qe", "q"), ("irelia", "wer", "e"), ("ekko", "qwe", "we"),
+    ("talon", "we", ""), ("zed", "qw", "w"),
+])
+def test_native_initial_action_parameters_for_every_champion(name, direction, distance):
+    game = scenario(name, "aatrox")
+    seen = game.observe(0)
+    assert set(np.flatnonzero(seen["uses_dir"])) == {Cmd.MOVE, Cmd.FLASH, *(Cmd[c.upper()] for c in direction)}
+    assert set(np.flatnonzero(seen["uses_dist"])) == {Cmd.FLASH, *(Cmd[c.upper()] for c in distance)}
+
+
+@pytest.mark.parametrize("slot,expected", tuple(enumerate((100, 200, 325, 485, 650))))
+def test_jayce_gate_bins_and_form_masks(slot, expected):
+    game = scenario("jayce", "aatrox", positions=((-500, 0), (440, 0)))
+    gate = tick(game, first=action(Cmd.E, 0, slot))["zones"][0]
+    assert gate["pos"] == pytest.approx((-500 + expected, 0))
+    tick(game, first=action(Cmd.R))
+    obs = game.observe(0)
+    assert not obs["uses_dir"][Cmd.Q:Cmd.FLASH].any()
+    assert not obs["uses_dist"][Cmd.Q:Cmd.FLASH].any()
+
+
+def test_ahri_r_zero_direction_is_forward_after_moving_backwards():
+    game = scenario("ahri", "aatrox", positions=((0, 0), (550, 0)))
+    backwards = tick(game, first=action(Cmd.MOVE, NUM_DIRS//2))
+    assert backwards["players"][0]["pos"][0] < 0
+    forward = tick(game, first=action(Cmd.R, 0))
+    assert forward["players"][0]["pos"][0] > backwards["players"][0]["pos"][0]

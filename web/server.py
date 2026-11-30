@@ -16,10 +16,12 @@ from urllib.parse import urlsplit
 from aiohttp import WSMsgType, web
 import torch
 
-from ataraxos.arena import CHAMPIONS, Cmd, Duel, ROOT, SPEC, load_champion, load_spec, spec_champions
+from ataraxos.arena import (CHAMPIONS, NUM_CMDS, Cmd, Duel, ROOT, SPEC, entity_limit, load_champion,
+                            load_spec, spec_champions, trim_entities)
 from ataraxos.artifacts import write_json
 from ataraxos.bots import BOTS, actions
 from ataraxos.evaluation import NOOP, Pilot, load_model
+from ataraxos.trainer import CHECKPOINT_VERSION
 
 STATIC = Path(__file__).resolve().parent / "static"
 LOCAL_ASSETS = STATIC.parent / "local_assets"
@@ -111,7 +113,8 @@ class Catalogue:
 
     @staticmethod
     def model_champions(state):
-        if not isinstance(state, dict) or "ema" not in state or "spec" not in state:
+        if (not isinstance(state, dict) or state.get("version") != CHECKPOINT_VERSION
+                or state.get("kind") not in ("mirror-policy", "mirror-training") or "ema" not in state):
             raise ValueError("未找到可部署的策略权重")
         from_spec = list(dict.fromkeys(spec_champions(state["spec"])))
         champions = list(state.get("champions", from_spec))
@@ -176,6 +179,7 @@ class Match:
         self.rival = rival
         self.label = label
         self.game = Duel(spec, seed)
+        self.entity_count = entity_limit(spec)
         self.pilot = None if isinstance(rival, str) else Pilot(rival, device, seed+1, temperature, bf16)
         self.queue = deque(maxlen=24)
         self.frames = [self.game.snapshot()]
@@ -195,13 +199,13 @@ class Match:
         decision = tick % arena["decision_ticks"] == 0
         enemy = NOOP
         if decision:
-            obs, mask = self.game.observe(1)
+            obs = trim_entities(self.game.observe(1), self.entity_count)
             if self.pilot:
-                enemy, self.policy = self.pilot.command(obs, mask)
+                enemy, self.policy = self.pilot.command(obs)
             else:
-                enemy = actions(self.rival, obs, mask, [self.seed], tick//arena["decision_ticks"],
+                enemy = actions(self.rival, obs, [self.seed], tick//arena["decision_ticks"],
                                 arena["radius"])[0].tolist()
-                self.policy = dict(action=enemy, win=None, cmd=[int(enemy[0] == j) for j in range(8)],
+                self.policy = dict(action=enemy, win=None, cmd=[int(enemy[0] == j) for j in range(NUM_CMDS)],
                                    dir=None, dist=None)
         human = self.queue.popleft() if self.queue else None
         self.game.advance((human or NOOP, enemy), points=(True, False), ticks=1, apply=(human is not None, decision))

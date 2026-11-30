@@ -157,7 +157,6 @@ void Game::scenario(std::array<Vec,2> positions, std::array<double,2> hp) {
     current = {};
     stats = {};
     seat_stats = {};
-    seat_stats_complete = true;
     if (visual) {
         visual->events.clear();
         visual->swings = {};
@@ -280,7 +279,7 @@ void Game::conceal(int seat, double t) {
 }
 
 void Game::mask(int i, const Fighter& other, bool* out, double enemy_time) const {
-    std::fill(out,out+8,false);
+    std::fill_n(out,num_cmds,false);
     out[NOOP] = true;
     const auto& p = current.p[i];
     const auto& kit = config(i);
@@ -354,25 +353,80 @@ void Game::mask(int i, const Fighter& other, bool* out, double enemy_time) const
     out[W] = ready(p.w_ready,t);
     out[R] = ready(p.r_ready,t);
 }
-Action Game::action(int i, int cmd, int direction, int distance, bool mirror) const {
-    if (cmd < 0 || cmd > FLASH || direction < 0 || direction >= 16 || distance < 0 || distance >= 2)
-        throw std::invalid_argument("action out of range");
-    const auto& enemy = delayed().p[1-i];
-    const auto& own = current.p[i];
-    Vec x = known_position(1-i,enemy,history_now())-own.pos;
-    double aim_distance = x.norm();
-    x = x.norm2() > eps ? x.unit() : current.p[i].face;
-    Vec rot = bearing(tau * direction / 16 * (mirror ? -1 : 1));
+Vec Game::delayed_axis(int i) const {
+    const auto& p = current.p[i];
+    Vec delta = known_position(1-i,delayed().p[1-i],history_now())-p.pos;
+    return delta.norm2() > eps ? delta.unit() : p.face;
+}
+
+Game::Parameters Game::parameters(int i, int cmd, double t) const {
     const auto& kit = config(i);
-    double d = cmd == E ? (distance ? kit.e_long : kit.e_short)
-                       : (distance ? kit.f_long : kit.f_short);
-    Vec aim = x*rot.x+x.left()*rot.y;
-    if (mage_kit(kit.champion) || assassin_kit(kit.champion)) {
-        if (cmd >= Q && cmd <= R && cmd != E) d = aim_distance;
-        if (cmd == R && kit.champion == ChampionId::Akali && own.recast_r > now()
-            && direction == 0 && own.motion == MOVE) aim = own.move;
+    const auto& p = current.p[i];
+    auto bins = [](double lo, double hi) {
+        std::array<double,num_dists> values{};
+        for (int k = 0; k < num_dists; ++k) values[k] = lo+(hi-lo)*k/(num_dists-1);
+        return Parameters{true,values};
+    };
+    if (cmd == FLASH) return bins(.2*kit.f_max,kit.f_max);
+    if (cmd == MOVE) return {true};
+    if (cmd < Q || cmd > R) return {false};
+    double range = ability(i,p,cmd).range;
+    switch (kit.champion) {
+    case ChampionId::Aatrox:
+        return cmd == E ? bins(kit.e_min,kit.e_max) : Parameters{cmd != R};
+    case ChampionId::Darius:
+        return {cmd == E};
+    case ChampionId::Renekton:
+        return {cmd == E};
+    case ChampionId::Camille:
+        return {cmd == W || cmd == E};
+    case ChampionId::Ahri:
+        return {cmd != W};
+    case ChampionId::Jayce:
+        if (!p.form && cmd == E) return {true,{100,200,325,485,650}};
+        return {!p.form && cmd == Q};
+    case ChampionId::Akali:
+        if (cmd == W) return bins(0,350.);
+        if (cmd == R) return {p.recast_r > t};
+        return {cmd != E || p.mark_kind != MarkKind::AkaliE || p.mark_end <= t};
+    case ChampionId::Hwei:
+        if (!p.hwei_book) return {cmd == R};
+        if (cmd == R || (p.hwei_book == 2 && cmd == E)) return {false};
+        if ((p.hwei_book == 1 && cmd == W) || (p.hwei_book == 2 && cmd == W)
+            || (p.hwei_book == 3 && (cmd == W || cmd == E)))
+            return bins(0,kit.abilities[QQSlot+(p.hwei_book-1)*3+cmd-Q].range);
+        return {true};
+    case ChampionId::Syndra:
+        if (cmd == Q || (cmd == W && p.w_charges)) return bins(0,range);
+        return {cmd == E};
+    case ChampionId::Irelia:
+        if (cmd == E) return {true,{.15*range,.35*range,.55*range,.78*range,range}};
+        return {cmd != Q};
+    case ChampionId::Ekko:
+        if (cmd == W) return bins(0,range);
+        if (cmd == E) return bins(.4*range,range);
+        return {cmd == Q};
+    case ChampionId::Talon:
+        return {cmd == W || cmd == E};
+    case ChampionId::Zed:
+        if (cmd == W) {
+            const auto* shadow = find_object(i,ObjectKind::ZedShadowW,t);
+            return shadow && !shadow->used ? Parameters{false} : bins(325,range);
+        }
+        return {cmd == Q};
     }
-    return {cmd,aim,d,false,mirror ? (16-direction)%16 : direction,distance};
+    return {false};
+}
+
+Action Game::action(int i, int cmd, int direction, int distance, bool mirror) const {
+    if (cmd < 0 || cmd >= num_cmds || direction < 0 || direction >= num_dirs || distance < 0 || distance >= num_dists)
+        throw std::invalid_argument("action out of range");
+    const auto params = parameters(i,cmd,now());
+    int index = mirror ? (num_dirs-direction)%num_dirs : direction;
+    Vec x = delayed_axis(i), rot = bearing(tau*index/num_dirs);
+    Vec aim = params.direction ? x*rot.x+x.left()*rot.y : current.p[i].face;
+    bool uses_distance = params.distances.back() > 0;
+    return {cmd,aim,params.distances[distance],false,params.direction ? index : -1,uses_distance ? distance : -1};
 }
 Action Game::point(int cmd, Vec target, int seat) const {
     if (cmd < 0 || cmd > ATTACK_MOVE || !std::isfinite(target.x) || !std::isfinite(target.y))
@@ -380,7 +434,15 @@ Action Game::point(int cmd, Vec target, int seat) const {
     const auto& p = current.p[seat];
     Vec delta = target-p.pos;
     double d = delta.norm();
-    return {cmd,d > eps ? delta*(1/d) : p.face,d,true,0,0};
+    Vec aim = d > eps ? delta*(1/d) : p.face;
+    auto params = parameters(seat,cmd,now());
+    Vec x = delayed_axis(seat);
+    int direction = int(std::lround(std::atan2(x.cross(aim),x.dot(aim))*num_dirs/tau));
+    auto nearest = std::min_element(params.distances.begin(),params.distances.end(),[d](double a,double b) {
+        return std::abs(d-a) < std::abs(d-b);
+    });
+    int distance = params.distances.back() > 0 ? int(nearest-params.distances.begin()) : -1;
+    return {cmd,aim,d,true,params.direction ? (direction+num_dirs)%num_dirs : -1,distance};
 }
 bool Game::threatened(int i, double t) const {
     const auto& enemy = current.p[1-i];
@@ -605,12 +667,7 @@ void Game::cast_kit(int i, const Action& a, double t) {
         if (!next_r) { p.r_end = t+spell.duration; p.r_charges = 3; }
         --p.r_charges;
         p.r_next = t+1;
-        Vec direction = a.dir;
-        if (!a.point && a.dir_index == 0) {
-            if (p.motion == MOVE) direction = p.move;
-            else if (p.motion == STOP && (p.goal-p.pos).norm2() > eps) direction = (p.goal-p.pos).unit();
-        }
-        apply_dash(i,p.pos+direction*spell.range,spell.move_speed+ms(i,p,t),SpiritRush,t);
+        apply_dash(i,p.pos+a.dir*spell.range,spell.move_speed+ms(i,p,t),SpiritRush,t);
         p.trail_cmd = R;
         emit({Effect::SkillImpact,i,p.dash_goal,p.pos,0,0,0,3-p.r_charges,true,false,0,"ahri_r_dash"});
         return;
@@ -623,7 +680,7 @@ void Game::cast_kit(int i, const Action& a, double t) {
     if (id == ChampionId::Camille && a.cmd == R) p.untargetable = p.cast_end;
     if (id == ChampionId::Jayce && p.form && a.cmd == E) current.p[1-i].root = std::max(current.p[1-i].root,p.cast_end);
     if (!mobile_cast(kit,p) && spell.cast > 0) p.motion = NOOP;
-    if (a.cmd == Q || a.cmd == E) p.face = a.dir;
+    if (a.dir_index >= 0 && (a.cmd == Q || a.cmd == E)) p.face = a.dir;
 }
 void Game::advance(const std::array<Action,2>& actions, int ticks, std::array<bool,2> apply) {
     if (clock.done) return;
@@ -1535,204 +1592,182 @@ void Game::tick() {
     history[clock.tick%history.size()] = current;
 }
 
-void Game::observe(int i, bool mirror, float* out, bool* legal, bool privileged) const {
+namespace {
+template<std::size_t N, typename... T>
+void write_features(float* out, T... values) {
+    static_assert(sizeof...(values) == N);
+    ((*out++ = float(values == 0 ? 0 : values)), ...);
+}
+struct ObservedEntity {
+    int family, kind, owner;
+    Vec pos, dir, to;
+    double radius, inner, angle, left, activate, distance, stage;
+    bool returning = false, accelerated = false;
+};
+}
+
+void Game::observe(int i, bool mirror, Observation out) const {
+    const bool privileged = out.privileged_feat != nullptr;
     const auto& past = privileged ? current : delayed();
     const auto& p = current.p[i];
     const auto& b = past.p[1-i];
-    double t = now(), old = privileged ? t : history_now(), sign = mirror ? -1 : 1;
-    bool past_seen = visible(1-i,b,old);
-    bool live_seen = visible(1-i,current.p[1-i],t);
-    bool enemy_seen = privileged || (past_seen && live_seen);
-    Vec delta = (privileged ? b.pos : known_position(1-i,b,old))-p.pos;
-    Vec x = delta.norm2() > eps ? delta.unit() : p.face;
-    auto put = [&](double z) { *out++ = float(z == 0 ? 0 : z); };
-    auto vec = [&](Vec v, double scale) { put(x.dot(v)/scale); put(x.cross(v)*sign/scale); };
-    double r = range(i,p,b,t,old);
-    put(delta.norm()/c.radius);
-    put(p.face.cross(x)*sign);
-    put(p.face.dot(x));
-    vec(p.pos*-1,c.radius);
-    put((c.radius-config(i).body-p.pos.norm())/c.radius);
-    put(rem(c.limit,t)/c.limit);
-    put((t-old)/c.limit);
-    put(r/c.radius);
-    auto fighter = [&](int seat, const Fighter& f, double time, bool own) {
-        const auto& c = config(seat);
-        put(f.hp/hp_max(seat,f,time));
-        if (!own && !enemy_seen) {
-            for (std::size_t k = 1; k < player_names.size(); ++k) put(0);
-            return;
-        }
-        vec(f.velocity,c.speed);
-        vec(f.face,1.);
-        put(f.cast/7.);
-        double left = rem(f.cast_end,time);
-        put(left);
-        put(f.cast && f.cast_end>f.cast_start ? std::clamp(1-left/(f.cast_end-f.cast_start),0.,1.) : 0.);
-        vec(f.cast ? f.cast_dir : Vec{},1.);
-        put(rem(f.aa_ready,time));
-        put(rem(f.aa_windup,time));
-        put(rem(f.q_ready,time)/(new_kit(c) ? ability(seat,f,Q).cooldown : c.q_cd));
-        put(f.q_stage/2.);
-        put(rem(f.q_window,time)/c.q_window);
-        put(rem(f.q_next,time));
-        put(rem(f.w_ready,time)/(new_kit(c) ? ability(seat,f,W).cooldown : c.w_cd));
-        put(rem(f.e_ready,time)/(new_kit(c) ? ability(seat,f,E).cooldown : c.e_cd));
-        put(rem(f.r_ready,time)/c.r_cd);
-        put(rem(f.flash_ready,time)/c.f_cd);
-        put(rem(f.p_ready,time)/c.p_cd);
-        put(rem(f.r_end,time)/c.r_duration);
-        put(ms_bonus(seat,f,time));
-        put(rem(f.cc,time));
-        put(rem(f.slow,time));
-        put(f.pull || !ready(f.pull_lock,time));
-        put(f.dash);
-        put(f.flash_used);
-        vec(own && f.dash ? f.dash_goal-f.pos : Vec{},c.radius);
-        vec(f.pull ? f.pull_goal-f.pos : Vec{},c.radius);
-        put(own ? f.motion/9. : 0.);
-        put(ms(seat,f,time)/c.speed);
-    };
-    fighter(i,p,t,true);
-    fighter(1-i,b,old,false);
-    auto objects = [&](const Frame& fr, int j, double time) {
-        if (i != j && !enemy_seen) {
-            for (std::size_t k = 0; k <= object_names.size(); ++k) put(0);
-            return;
-        }
-        const auto& c = config(j);
-        const auto& m = fr.missile[j];
-        const auto& w = fr.tether[j];
-        bool missile_active = m.left > 0;
-        bool tether_active = w.end > time && enemy_seen;
-        put(missile_active);
-        vec(missile_active ? m.pos-p.pos : Vec{},c.radius);
-        vec(missile_active ? m.dir : Vec{},1.);
-        put(m.left/c.w_range);
-        put(tether_active);
-        vec(tether_active ? w.anchor-p.pos : Vec{},c.radius);
-        vec(tether_active ? w.dir : Vec{},1.);
-        put(enemy_seen ? rem(w.end,time)/c.w_tether : 0);
-    };
-    objects(current,i,t);
-    objects(past,1-i,old);
-    for (int cmd = 0; cmd < 8; ++cmd) put(p.last_cmd == cmd);
-    bool directed = p.last_cmd == MOVE || p.last_cmd == Q || p.last_cmd == W || p.last_cmd == E || p.last_cmd == FLASH;
-    put(directed ? std::cos(tau*p.last_dir/16) : 0.);
-    put(directed ? std::sin(tau*p.last_dir/16)*sign : 0.);
-    put((p.last_cmd == E || p.last_cmd == FLASH) ? p.last_dist : 0);
-    vec(p.motion == MOVE ? p.move : Vec{},1.);
-    vec(p.motion == STOP ? p.goal-p.pos : Vec{},c.radius);
-    put(p.aa_empowered && p.aa_windup > 0);
-    auto extended = [&](const Frame& fr,int j,double time) {
-        const auto& f = fr.p[j];
-        const auto& kit = config(j);
-        double max_hp = hp_max(j,f,time);
-        for (int k = 0; k < 6; ++k) put(int(kit.champion) == k);
-        if (i != j && !enemy_seen) {
-            for (std::size_t k = 6; k < extra_player_names.size()+projectile_slots*projectile_fields.size()+zone_slots*zone_fields.size(); ++k)
-                put(0);
-            return;
-        }
-        put(kit.resource_max ? f.resource/kit.resource_max : 0);
-        put(kit.resource_type == Resource::Mana);
-        put(kit.resource_type == Resource::Fury);
-        put(fury_ready(kit,f));
-        put(f.shield_phys/max_hp); put(f.shield_magic/max_hp); put(f.shield_all/max_hp);
-        put(f.form);
-        for (double cd : f.alt_ready) put(rem(cd,time));
-        double max_stacks = kit.champion == ChampionId::Ahri ? 9. : kit.champion == ChampionId::Irelia ? 4.
-            : kit.champion == ChampionId::Talon || kit.champion == ChampionId::Ekko ? 3. : 5.;
-        put(f.stacks/max_stacks);
-        double q_buff = kit.champion == ChampionId::Camille && f.q_stage ? rem(f.q_window,time) : 0.;
-        put(std::max({rem(f.buff_end,time),rem(f.boost_end,time),q_buff}));
-        put(q_buff > 0 && ready(f.q_next,time));
-        put(rem(f.wall_hang,time)); put(rem(f.untargetable,time));
-        put(rem(std::max(f.cage_end,f.caged_end),time));
-        put(f.r_charges/3.); put(rem(f.charm,time)); put(f.w_charges/3.);
-        bool gate = f.gate_end > time;
-        put(gate);
-        vec(gate ? f.gate_pos-p.pos : Vec{},c.radius);
-        vec(gate ? f.gate_dir : Vec{},1.);
-        put(rem(f.stun,time)); put(rem(f.knockback,time)); put(rem(f.e_window,time));
+    const auto& delayed_enemy = delayed().p[1-i];
+    const auto& live_enemy = current.p[1-i];
+    double t = now(), delayed_time = history_now(), old = privileged ? t : delayed_time;
+    double sign = mirror ? -1. : 1.;
+    bool actor_seen = visible(1-i,delayed_enemy,delayed_time) && visible(1-i,live_enemy,t);
+    bool enemy_seen = privileged || actor_seen;
+    Vec known = known_position(1-i,delayed_enemy,delayed_time);
+    Vec actor_x = delayed_axis(i);
+    Vec delta = (privileged ? b.pos : known)-p.pos;
+    Vec x = privileged && delta.norm2() > eps ? delta.unit() : privileged ? p.face : actor_x;
+    auto project = [&](Vec v, double scale = 1.) { return Vec{x.dot(v)/scale,x.cross(v)*sign/scale}; };
+    Vec center = project(p.pos*-1,c.radius);
+    Vec movement = project(p.motion == MOVE ? p.move : Vec{});
+    Vec goal = project(p.motion == STOP || p.motion == ATTACK_MOVE ? p.goal-p.pos : Vec{},c.radius);
+    Vec last = p.last_dir >= 0 ? bearing(tau*p.last_dir/num_dirs) : Vec{};
+    double last_dist = p.last_dist >= 0 ? double(p.last_dist)/(num_dists-1) : 0.;
+    double own_range = enemy_seen ? range(i,p,b,t,old)
+        : attack_range(i,p,t)+body(i,p,t)+config(1-i).body;
+    write_features<global_fields.size()>(out.global_feat,
+        delta.norm()/c.radius,p.face.cross(x)*sign,p.face.dot(x),center.x,center.y,
+        (c.radius-config(i).body-p.pos.norm())/c.radius,rem(c.limit,t)/c.limit,t-old,
+        own_range/c.radius,enemy_seen ? range(1-i,b,p,old,t)/c.radius : 0.,
+        movement.x,movement.y,goal.x,goal.y,p.aa_empowered && p.aa_windup > t,last.x,last.y*sign,last_dist);
+    out.global_cats[0] = p.last_cmd;
 
-        auto projectile = [&](const Projectile& shot) {
-            if (!enemy_seen && i == j && shot.tracking && !shot.returning) {
-                for (std::size_t k = 0; k < projectile_fields.size(); ++k) put(0);
-                return;
-            }
-            bool active = shot.kind != MissileKind::None;
-            put(int(shot.kind)/double(int(MissileKind::RangedAA)));
-            vec(active ? shot.pos-p.pos : Vec{},c.radius);
-            vec(active ? shot.dir : Vec{},1.);
-            put(shot.left/c.radius); put(shot.radius/c.radius);
-            put(shot.returning); put(shot.accelerated);
-        };
-        for (int slot = 0; slot < projectile_slots; ++slot) {
-            const auto& missile = fr.missile[j];
-            if (slot == 0 && missile.left > 0) {
-                projectile({MissileKind::AatroxW,missile.pos,missile.dir,{}, {},missile.left,kit.w_speed,kit.w_width});
-            } else projectile(fr.projectiles[j][slot]);
-        }
-        for (const auto& z : zones(fr,j,time)) {
-            if (!enemy_seen && i == j && z.kind == ZoneKind::AatroxTether) {
-                for (std::size_t k = 0; k < zone_fields.size(); ++k) put(0);
-                continue;
-            }
-            bool active = z.kind != ZoneKind::None;
-            put(int(z.kind)/double(int(ZoneKind::RenektonStorm)));
-            vec(active ? z.pos-p.pos : Vec{},c.radius);
-            vec(active && z.dir.norm2() > eps ? z.dir : Vec{},1.);
-            put(z.left); put(z.radius/c.radius); put(z.inner/c.radius); put(z.angle/tau);
-            vec(active ? z.to-p.pos : Vec{},c.radius);
-        }
-    };
-    extended(current,i,t);
-    extended(past,1-i,old);
-    auto observe_new = [&](const Frame& fr, int seat, double time, bool seen) {
-        const auto& f = fr.p[seat];
+    auto fighter = [&](int side, const Fighter& f, double time, bool seen) {
+        int seat = side ? 1-i : i;
         const auto& kit = config(seat);
-        for (std::size_t k = 6; k < champion_names.size(); ++k) put(std::size_t(kit.champion) == k);
-        put(kit.resource_type == Resource::Energy);
-        put(i == seat ? visible(seat,f,time) : seen);
-        const auto& live = current.p[seat];
-        put(!visible(seat,live,t) ? rem(live.stealth,t) : !visible(seat,f,time) ? rem(f.stealth,time) : 0);
-        if (seen) {
-            put(f.hwei_book);
-            put(f.mark_end > time ? int(f.mark_kind) : 0);
-            put(rem(f.mark_end,time));
-            put(f.mark_end > time ? f.mark_damage/hp_max(1-seat,fr.p[1-seat],time) : 0);
-            put(rem(f.fear,time)); put(rem(f.root,time)); put(rem(f.channel,time));
-            vec(kit.champion == ChampionId::Ekko ? f.echo_pos-p.pos : Vec{},c.radius);
-            put(kit.champion == ChampionId::Ekko ? f.echo_heal/kit.hp : 0);
-        } else {
-            for (int k = 0; k < 10; ++k) put(0);
+        auto* feat = out.fighter_feat+side*fighter_fields.size();
+        auto* cats = out.fighter_cats+side*fighter_categories.size();
+        double max_hp = hp_max(seat,f,time);
+        cats[0] = int(kit.champion);
+        cats[1] = int(kit.resource_type);
+        if (!seen) {
+            std::fill_n(feat,fighter_fields.size(),0.f);
+            std::fill(cats+2,cats+fighter_categories.size(),0);
+            feat[0] = float(f.hp/max_hp);
+            return;
         }
-        std::array<std::pair<double,int>,world_slots> nearest;
-        int count = 0;
-        if (seen) for (int k = 0; k < world_slots; ++k) {
-            const auto& o = fr.objects[seat][k];
+        cats[2] = f.cast;
+        cats[3] = f.q_stage;
+        cats[4] = f.form;
+        cats[5] = f.hwei_book;
+        cats[6] = f.mark_end > time ? int(f.mark_kind) : 0;
+        cats[7] = side ? true : visible(seat,f,time);
+        Vec vel = project(f.velocity,kit.speed), face = project(f.face);
+        Vec aim = project(f.cast ? f.cast_dir : Vec{});
+        Vec dash = project(f.dash ? f.dash_goal-f.pos : Vec{},c.radius);
+        Vec pull = project(f.pull ? f.pull_goal-f.pos : Vec{},c.radius);
+        bool ekko = kit.champion == ChampionId::Ekko;
+        Vec echo = project(ekko ? f.echo_pos-p.pos : Vec{},c.radius);
+        double left = rem(f.cast_end,time);
+        double max_stacks = kit.champion == ChampionId::Ahri ? 9. : kit.champion == ChampionId::Irelia ? 4.
+            : kit.champion == ChampionId::Talon || ekko ? 3. : 5.;
+        double q_buff = kit.champion == ChampionId::Camille && f.q_stage ? rem(f.q_window,time) : 0.;
+        double dash_speed = new_kit(kit) ? f.dash_speed : kit.e_speed;
+        write_features<fighter_fields.size()>(feat,
+            f.hp/max_hp,vel.x,vel.y,face.x,face.y,left,
+            f.cast && f.cast_end > f.cast_start ? std::clamp(1-left/(f.cast_end-f.cast_start),0.,1.) : 0.,
+            aim.x,aim.y,rem(f.aa_ready,time),rem(f.aa_windup,time),
+            rem(f.q_ready,time)/(new_kit(kit) ? ability(seat,f,Q).cooldown : kit.q_cd),
+            rem(f.q_window,time)/kit.q_window,rem(f.q_next,time),
+            rem(f.w_ready,time)/(new_kit(kit) ? ability(seat,f,W).cooldown : kit.w_cd),
+            rem(f.e_ready,time)/(new_kit(kit) ? ability(seat,f,E).cooldown : kit.e_cd),
+            rem(f.r_ready,time)/kit.r_cd,rem(f.flash_ready,time)/kit.f_cd,rem(f.p_ready,time)/kit.p_cd,
+            rem(f.r_end,time)/kit.r_duration,ms_bonus(seat,f,time),rem(f.cc,time),rem(f.slow,time),
+            rem(f.stun,time),rem(f.charm,time),rem(f.knockback,time),rem(f.fear,time),rem(f.root,time),
+            rem(f.channel,time),rem(f.untargetable,time),f.pull || f.pull_lock > time,f.dash,
+            rem(f.stealth,time),f.flash_used,dash.x,dash.y,pull.x,pull.y,ms(seat,f,time)/kit.speed,
+            kit.resource_max ? f.resource/kit.resource_max : 0.,fury_ready(kit,f),
+            f.shield_phys/max_hp,f.shield_magic/max_hp,f.shield_all/max_hp,
+            rem(f.alt_ready[0],time),rem(f.alt_ready[1],time),rem(f.alt_ready[2],time),f.stacks/max_stacks,
+            std::max({rem(f.buff_end,time),rem(f.boost_end,time),q_buff}),q_buff > 0 && ready(f.q_next,time),
+            rem(f.wall_hang,time),rem(std::max(f.cage_end,f.caged_end),time),f.r_charges/3.,f.w_charges/3.,
+            rem(f.e_window,time),rem(f.mark_end,time),
+            f.mark_end > time ? f.mark_damage/config(1-seat).hp : 0.,
+            echo.x,echo.y,ekko ? f.echo_heal/kit.hp : 0.,f.slow > time ? f.slow_amount : 0.,
+            f.aa_boost ? std::min(rem(f.aa_boost_end,time),c.limit) : 0.,
+            rem(f.shield_end,time),rem(f.stacks_end,time),rem(f.speed_end,time),rem(f.aura_end,time),
+            rem(f.recast_r,time),rem(f.r_next,time),rem(f.reveal_end,time),
+            f.dash ? (f.dash_goal-f.pos).norm()/std::max(dash_speed,1.) : 0.,
+            rem(f.aa_self_lock,time),rem(f.pull_lock,time),rem(f.shred_end,time),f.shred_armor,f.shred_mr);
+    };
+    fighter(0,p,t,true);
+    fighter(1,b,old,enemy_seen);
+
+    std::array<ObservedEntity,2*(1+projectile_slots+zone_slots+world_slots)> entities;
+    std::array<std::pair<double,int>,entities.size()> nearest;
+    int count = 0;
+    auto add = [&](ObservedEntity entity) {
+        entities[count] = entity;
+        nearest[count] = {(entity.pos-p.pos).norm2(),count};
+        ++count;
+    };
+    auto gather = [&](const Frame& frame, int seat, int side, double time) {
+        const auto& kit = config(seat);
+        const auto& m = frame.missile[seat];
+        if (m.left > 0)
+            add({ProjectileEntity,int(MissileKind::AatroxW),side,m.pos,m.dir,m.pos+m.dir*m.left,
+                kit.w_width,0,0,m.left/kit.w_speed,0,m.left,0});
+        for (const auto& shot : frame.projectiles[seat]) {
+            if (shot.kind == MissileKind::None || (!enemy_seen && shot.tracking && !shot.returning)) continue;
+            double left = shot.expires > 0 ? rem(shot.expires,time) : shot.left/std::max(shot.speed,1.);
+            add({ProjectileEntity,int(shot.kind),side,shot.pos,shot.dir,shot.to,shot.radius,0,0,left,
+                rem(shot.activate,time),shot.left,0,shot.returning,shot.accelerated});
+        }
+        for (const auto& z : zones(frame,seat,time)) {
+            if (z.kind == ZoneKind::None || (!enemy_seen && z.kind == ZoneKind::AatroxTether)) continue;
+            add({ZoneEntity,zone_offset+int(z.kind),side,z.pos,z.dir,z.to,z.radius,z.inner,z.angle,z.left,
+                0,(z.to-z.pos).norm(),0});
+        }
+        for (const auto& o : frame.objects[seat]) {
+            if (o.kind == ObjectKind::None || o.end <= time) continue;
             bool locates_enemy = o.kind == ObjectKind::HweiR || o.kind == ObjectKind::HweiSignature
                 || o.kind == ObjectKind::AkaliRing || o.kind == ObjectKind::IreliaWall
                 || (o.kind == ObjectKind::TalonBlades && o.stage >= 2);
-            if (o.kind != ObjectKind::None && o.end > time && (enemy_seen || !locates_enemy))
-                nearest[count++] = {(o.pos-p.pos).norm2(),k};
-        }
-        std::sort(nearest.begin(),nearest.begin()+count);
-        for (int k = 0; k < observed_objects; ++k) {
-            if (k >= count) {
-                for (std::size_t j = 0; j < world_object_fields.size(); ++j) put(0);
-                continue;
-            }
-            const auto& o = fr.objects[seat][nearest[k].second];
-            put(int(o.kind)/double(int(ObjectKind::EkkoEcho)));
-            vec(o.pos-p.pos,c.radius); vec(o.dir,1.);
-            vec(o.to.norm2()>eps ? o.to-p.pos : Vec{},c.radius);
-            put(o.radius/c.radius); put(rem(o.end,time)); put(rem(o.at,time)); put(o.stage);
+            if (!enemy_seen && locates_enemy) continue;
+            add({WorldEntity,world_offset+int(o.kind),side,o.pos,o.dir,o.to,o.radius,o.inner,0,
+                rem(o.end,time),rem(o.at,time),(o.to-o.pos).norm(),o.stage/4.});
         }
     };
-    observe_new(current,i,t,true);
-    observe_new(past,1-i,old,enemy_seen);
-    mask(i,b,legal,old);
+    gather(current,i,0,t);
+    if (enemy_seen) gather(past,1-i,1,old);
+    int used = std::min(count,max_entities);
+    std::partial_sort(nearest.begin(),nearest.begin()+used,nearest.begin()+count);
+    for (int k = 0; k < max_entities; ++k) {
+        auto* feat = out.entity_feat+k*entity_fields.size();
+        auto* cats = out.entity_cats+k*entity_categories.size();
+        out.entity_mask[k] = k < used;
+        if (k >= used) {
+            std::fill_n(feat,entity_fields.size(),0.f);
+            std::fill_n(cats,entity_categories.size(),0);
+            continue;
+        }
+        const auto& e = entities[nearest[k].second];
+        Vec rel = project(e.pos-p.pos,c.radius), dir = project(e.dir), to = project(e.to-p.pos,c.radius);
+        write_features<entity_fields.size()>(feat,rel.x,rel.y,dir.x,dir.y,to.x,to.y,e.radius/c.radius,e.inner/c.radius,
+            e.angle/tau,e.left,e.activate,e.distance/c.radius,e.stage,e.returning,e.accelerated);
+        cats[0] = e.family;
+        cats[1] = e.kind;
+        cats[2] = e.owner;
+    }
+
+    mask(i,b,out.legal_cmd,old);
+    for (int cmd = 0; cmd < num_cmds; ++cmd) {
+        const auto params = parameters(i,cmd,t);
+        out.uses_dir[cmd] = params.direction;
+        out.uses_dist[cmd] = params.distances.back() > 0;
+    }
+    if (privileged) {
+        Vec residual = (live_enemy.pos-known)*(1./300);
+        double rx = std::clamp(actor_x.dot(residual),-2.,2.);
+        double ry = std::clamp(actor_x.cross(residual)*sign,-2.,2.);
+        Vec velocity = live_enemy.velocity*(1./config(1-i).speed);
+        write_features<belief_fields.size()>(out.belief_target,rx,ry,actor_x.dot(velocity),actor_x.cross(velocity)*sign);
+        out.belief_cast[0] = live_enemy.cast;
+        write_features<privileged_fields.size()>(out.privileged_feat,t-delayed_time,actor_seen,rx,ry,last.x,last.y*sign,last_dist);
+    }
 }
 }

@@ -5,11 +5,12 @@ import numpy as np
 import pytest
 import torch
 
-from ataraxos.arena import Batch, CHAMPIONS, Cmd, Duel, FIELDS, OBS_SIZE, load_champion
+from ataraxos.arena import Batch, CHAMPIONS, Cmd, Duel, ENTITY_KINDS, FIELDS, load_champion, select_obs
 from ataraxos.artifacts import save
 from ataraxos.bots import BOTS, actions
 from ataraxos.evaluation import load_model
-from ataraxos.policy import Policy
+from ataraxos.policy import Policy, tensor_obs
+from ataraxos.trainer import CHECKPOINT_VERSION
 from ataraxos.tournament import Entrant, bradley_terry, champion_pairings, checkpoint_path, main, round_robin
 
 
@@ -27,28 +28,18 @@ def test_champion_scripts_are_deterministic_and_legal_for_mixed_batches():
     batch = Batch([load_champion(key, limit=.5) for key in CHAMPIONS], 64, seed=21, threads=1)
     seeds = np.arange(64)
     for turn in range(12):
-        obs, mask = batch.observe()
+        obs = batch.observe()
         orders = np.empty((64, 2, 3), dtype=np.int32)
         for side in range(2):
+            public = select_obs(obs, (slice(None), side))
             for bot in BOTS:
-                chosen = actions(bot, obs[:, side], mask[:, side], seeds, turn)
-                np.testing.assert_array_equal(chosen, actions(bot, obs[:, side], mask[:, side], seeds, turn))
-                assert mask[seeds, side, chosen[:, 0]].all()
-            orders[:, side] = actions("AggressiveQE", obs[:, side], mask[:, side], seeds, turn)
-        batch.advance(orders)
-
-
-def test_aatrox_script_observation_prefix_is_supported():
-    batch = Batch(load_champion("aatrox"), 4, seed=81, threads=1)
-    for turn in range(20):
-        obs, mask = batch.observe()
-        orders = np.empty((4, 2, 3), dtype=np.int32)
-        for side in range(2):
-            for bot in BOTS:
-                selected = actions(bot, obs[:, side], mask[:, side], np.arange(4), turn)
-                legacy = actions(bot, obs[:, side, :117], mask[:, side], np.arange(4), turn)
-                np.testing.assert_array_equal(selected, legacy)
-            orders[:, side] = selected
+                chosen = actions(bot, public, seeds, turn)
+                np.testing.assert_array_equal(chosen, actions(bot, public, seeds, turn))
+                cmd = chosen[:, 0]
+                assert public["legal_cmd"][seeds, cmd].all()
+                assert not chosen[:, 1][~public["uses_dir"][seeds, cmd]].any()
+                assert not chosen[:, 2][~public["uses_dist"][seeds, cmd]].any()
+            orders[:, side] = actions("AggressiveQE", public, seeds, turn)
         batch.advance(orders)
 
 
@@ -58,13 +49,14 @@ def test_spell_script_repositions_live_returning_orb():
     bystander = (Cmd.NOOP, 0, 0)
     duel.advance(((Cmd.Q, 1, 0), bystander), ticks=1)
     for _ in range(40):
-        obs, mask = duel.observe(0)
-        if any(obs[FIELDS[f"own_projectile_{i}_returning"]] for i in range(8)):
+        obs = duel.observe(0)
+        is_orb = obs["entity_cats"][:, FIELDS["entity_cats"]["kind_id"]] == ENTITY_KINDS["projectile:ahri_q"]
+        if (is_orb & (obs["entity_feat"][:, FIELDS["entity_feat"]["returning"]] > .5)).any():
             break
         duel.advance((bystander, bystander), ticks=1)
     else:
         pytest.fail("Returning orb did not enter the public own-object slots")
-    command = actions("AggressiveQE", obs, mask, [1], turn=0)[0]
+    command = actions("AggressiveQE", obs, [1], turn=0)[0]
     assert command[0] == Cmd.R
     duel.advance((command.tolist(), bystander), ticks=1)
     for _ in range(40):
@@ -80,8 +72,8 @@ def test_cannon_script_casts_through_live_gate():
     duel.scenario(((-420, 0), (420, 0)), (1000, 1000))
     bystander = (Cmd.NOOP, 0, 0)
     for turn, expected in enumerate((Cmd.E, Cmd.Q)):
-        obs, mask = duel.observe(0)
-        command = actions("AggressiveQE", obs, mask, [1], turn=turn)[0]
+        obs = duel.observe(0)
+        command = actions("AggressiveQE", obs, [1], turn=turn)[0]
         assert command[0] == expected
         duel.advance((command.tolist(), bystander), ticks=1)
     for _ in range(35):
@@ -122,21 +114,20 @@ def test_cross_champion_round_robin_keeps_same_openings_and_reports_zero_sum():
     assert report["max_exploitability"] == pytest.approx(0.)
 
 
-def test_directory_checkpoints_legacy_inference_and_output(tmp_path, monkeypatch):
-    model = Policy(width=8, obs_size=117)
+def test_directory_checkpoints_inference_and_output(tmp_path, monkeypatch):
+    model = Policy(width=8, layers=1, entity_dim=8)
     spec = load_champion("aatrox", limit=.25)
-    spec.pop("champion")
-    config = dict(width=8, layers=1, auxiliary_weight=.1, aim_bias=1.1, bf16=False, algo="ppo")
+    config = dict(width=8, layers=1, entity_dim=8, auxiliary_weight=.1, aim_bias=1.1, bf16=False, algo="ppo", magnet_mode="uniform")
     for update in (3, 12):
         path = tmp_path/"ppo"/"snapshots"/f"policy-{update:05d}.pt"
-        save(path, dict(kind="mirror-policy", version=1, update=update, ema=model.state_dict(), config=config, spec=spec))
+        save(path, dict(kind="mirror-policy", version=CHECKPOINT_VERSION, update=update, ema=model.state_dict(), config=config, spec=spec))
     assert checkpoint_path(tmp_path/"ppo").stem == "policy-00012"
     selected = checkpoint_path(tmp_path/"ppo", 3)
     assert selected.stem == "policy-00003"
     loaded = load_model(torch.load(selected, weights_only=True), "cpu")
-    obs = torch.randn(1, 2, OBS_SIZE)
+    obs = tensor_obs(select_obs(Batch(spec, 1).observe(), (None, 0)), "cpu")
     h = loaded.initial(2, "cpu")
-    torch.testing.assert_close(loaded(obs, h)[0], model(obs[..., :117], h)[0], rtol=0, atol=0)
+    torch.testing.assert_close(loaded(obs, h)[0], model(obs, h)[0], rtol=0, atol=0)
 
     out = tmp_path/"results"
     monkeypatch.setattr(sys, "argv", ["tournament", str(tmp_path/"ppo"), "--round", "3", "--bots", "Random",

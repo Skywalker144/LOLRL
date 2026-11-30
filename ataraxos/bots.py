@@ -1,22 +1,51 @@
 """Deterministic scripts using only each seat's policy observation and mask."""
 import numpy as np
 
-from .arena import Cmd, FIELDS
+from .arena import CHAMPIONS, ENTITY_KINDS, FIELDS, NUM_DIRS, NUM_DISTS, Cmd, select_obs
 
 BOTS = ("Random", "AggressiveQE", "ReactiveCounter", "WStarter", "KiteAndAA")
-SPECIALISTS = ("darius", "renekton", "camille", "ahri", "jayce",
-               "akali", "hwei", "syndra", "irelia", "ekko", "talon", "zed")
-ANGLES = np.arange(16) * (2*np.pi/16)
+ANGLES = np.arange(NUM_DIRS) * (2*np.pi/NUM_DIRS)
 DIRECTIONS = np.stack((np.cos(ANGLES), np.sin(ANGLES)), axis=-1)
+BACK = NUM_DIRS // 2
+LEFT, RIGHT = NUM_DIRS // 4, 3 * NUM_DIRS // 4
+FARTHEST = NUM_DISTS - 1
 
 
-def actions(name, obs, legal, seeds, turn, radius=1000.):
-    obs = np.atleast_2d(obs)
-    legal = np.atleast_2d(legal)
-    n = len(obs)
+def direction(x, y):
+    return np.rint(np.arctan2(y, x) * NUM_DIRS / (2 * np.pi)).astype(int) % NUM_DIRS
+
+
+def landing(distance, spell_range):
+    return np.rint(np.clip(distance/spell_range, 0, 1)*FARTHEST).astype(int)
+
+
+def feature(obs, name):
+    side, _, field = name.partition("_")
+    if side in ("own", "enemy") and name not in FIELDS["global_feat"]:
+        index = int(side == "enemy")
+        key = "fighter_cats" if field in FIELDS["fighter_cats"] else "fighter_feat"
+        return obs[key][:, index, FIELDS[key][field]]
+    return obs["global_feat"][:, FIELDS["global_feat"][name]]
+
+
+def entity_kind(obs, side, kind):
+    cats = obs["entity_cats"]
+    return (obs["entity_mask"] & (cats[..., FIELDS["entity_cats"]["owner"]] == int(side == "enemy"))
+            & (cats[..., FIELDS["entity_cats"]["kind_id"]] == ENTITY_KINDS[kind]))
+
+
+def entity_feat(obs, *names):
+    return tuple(obs["entity_feat"][..., FIELDS["entity_feat"][name]] for name in names)
+
+
+def actions(name, obs, seeds, turn, radius=1000.):
+    if name not in BOTS:
+        raise ValueError(name)
+    if obs["legal_cmd"].ndim == 1:
+        obs = select_obs(obs, None)
+    legal = obs["legal_cmd"]
+    n = len(legal)
     result = np.zeros((n, 3), dtype=np.int32)
-
-    # Identical decisions for identical seed, turn, and public input.
     seeds = np.broadcast_to(np.asarray(seeds, dtype=np.uint64), (n,))
     key = seeds * 0x9e3779b1 + np.uint64(turn) * 0x85ebca6b
     key ^= key >> 12
@@ -24,34 +53,27 @@ def actions(name, obs, legal, seeds, turn, radius=1000.):
     if name == "Random":
         pick = (key % legal.sum(axis=1).astype(np.uint64)).astype(np.int32)
         result[:, 0] = ((legal.cumsum(1) > pick[:, None]) & legal).argmax(1)
-        result[:, 1] = np.where(np.isin(result[:, 0], [1, 3, 4, 5, 7]), (key >> 16) % 16, 0)
-        result[:, 2] = np.where(np.isin(result[:, 0], [5, 7]), (key >> 20) % 2, 0)
-        return result
-    if name not in BOTS:
-        raise ValueError(name)
-
-    specialist = np.zeros(n, dtype=bool)
-    for champion in SPECIALISTS:
-        field = FIELDS.get(f"own_champion_{champion}")
-        if field is None or field >= obs.shape[1]:
-            continue
-        rows = obs[:, field] > .5
-        if rows.any():
-            result[rows] = specialist_actions(champion, name, obs[rows], legal[rows], key[rows], radius)
-            specialist |= rows
-    if not specialist.any():
-        return aatrox_actions(name, obs, legal, key, radius)
-    legacy = ~specialist
-    if legacy.any():
-        result[legacy] = aatrox_actions(name, obs[legacy], legal[legacy], key[legacy], radius)
+        result[:, 1] = (key >> 16) % NUM_DIRS
+        result[:, 2] = (key >> 20) % NUM_DISTS
+    else:
+        ids = feature(obs, "own_champion_id")
+        for index in np.unique(ids):
+            rows = ids == index
+            if CHAMPIONS[index] == "aatrox":
+                result[rows] = aatrox_actions(name, select_obs(obs, rows), legal[rows], key[rows], radius)
+            else:
+                result[rows] = specialist_actions(CHAMPIONS[index], name, select_obs(obs, rows),
+                                                  legal[rows], key[rows], radius)
+    result[:, 1] *= obs["uses_dir"][np.arange(n), result[:, 0]]
+    result[:, 2] *= obs["uses_dist"][np.arange(n), result[:, 0]]
     return result
 
 
 def aatrox_actions(name, obs, legal, key, radius):
-    result = np.zeros((len(obs), 3), dtype=np.int32)
+    result = np.zeros((len(legal), 3), dtype=np.int32)
 
     def f(name):
-        return obs[:, FIELDS[name]]
+        return feature(obs, name)
 
     def use(cmd, condition=True, angle=0, length=0):
         apply = (result[:, 0] == Cmd.NOOP) & legal[:, cmd] & condition
@@ -60,22 +82,22 @@ def aatrox_actions(name, obs, legal, key, radius):
         result[:, 2] = np.where(apply, length, result[:, 2])
 
     d = f("distance") * radius
-    stage = np.rint(f("own_q_stage") * 2).astype(int)
+    stage = f("own_q_stage")
     sweet = np.array([550., 420., 200.])[stage]
-    cast = np.rint(f("own_cast") * 7).astype(int)
-    enemy_cast = np.rint(f("enemy_cast") * 7).astype(int)
+    cast = f("own_cast_cmd")
+    enemy_cast = f("enemy_cast_cmd")
     winding = f("own_aa_windup") > 0
-    sign = np.where(key % 2, 4, 12)
-    angle = np.rint(np.arctan2(f("enemy_vy") * 55, d + f("enemy_vx") * 55) * 16 / (2 * np.pi)).astype(int) % 16
+    sign = np.where(key % 2, LEFT, RIGHT)
+    angle = direction(d + f("enemy_vx") * 55, f("enemy_vy") * 55)
     aim = np.arctan2(f("own_aim_y"), f("own_aim_x"))
     adjust = d - sweet
     use(Cmd.E, (cast == Cmd.Q) & (f("own_cast_left") > .17) & (np.abs(adjust) > 100) & (np.abs(aim) < .55),
-        np.where(adjust > 0, 0, 8), np.abs(adjust) > 220)
+        np.where(adjust > 0, 0, BACK), landing(np.abs(adjust) - 75, 225))
     under_q = (enemy_cast == Cmd.Q) & (f("enemy_cast_left") > .06) & (d < 600)
-    tethered = f("enemy_tether") > 0
+    tethered = entity_kind(obs, "enemy", "zone:aatrox_tether").any(axis=1)
     defend = (under_q & (name in ("ReactiveCounter", "KiteAndAA"))) | tethered
-    use(Cmd.E, defend & (cast != Cmd.Q), sign, 1)
-    use(Cmd.FLASH, defend & (f("own_hp") < .38), sign, 1)
+    use(Cmd.E, defend & (cast != Cmd.Q), sign, FARTHEST)
+    use(Cmd.FLASH, defend & (f("own_hp") < .38), sign, FARTHEST)
 
     ready = ~winding & (cast == Cmd.NOOP)
     if name == "WStarter":
@@ -92,9 +114,9 @@ def aatrox_actions(name, obs, legal, key, radius):
     use(Cmd.Q, ready & engage_q, angle)
     use(Cmd.ATTACK, ready)
     use(Cmd.W, ready & (d > 300) & (d < 740), angle)
-    movement = np.where(adjust > 30, 0, np.where(adjust < -60, 8, sign))
+    movement = np.where(adjust > 30, 0, np.where(adjust < -60, BACK, sign))
     if name == "KiteAndAA":
-        movement = np.where(d > 320, 0, np.where(d < 235, 8, sign))
+        movement = np.where(d > 320, 0, np.where(d < 235, BACK, sign))
     elif name == "ReactiveCounter":
         movement = np.where(under_q, sign, movement)
     else:
@@ -103,22 +125,19 @@ def aatrox_actions(name, obs, legal, key, radius):
     return result
 
 
-def projectile_fields(obs, side, *names):
-    return tuple(obs[:, [FIELDS[f"{side}_projectile_{i}_{name}"] for i in range(8)]] for name in names)
-
-
 def incoming_skill(obs, radius):
-    kind, x, y, dx, dy, width = projectile_fields(obs, "enemy", "kind", "x", "y", "dx", "dy", "radius")
-    danger = np.isin(np.rint(7*kind), (1, 2, 4, 6))
+    x, y, dx, dy, width = entity_feat(obs, "rel_x", "rel_y", "dir_x", "dir_y", "radius")
+    danger = np.logical_or.reduce([entity_kind(obs, "enemy", "projectile:" + name)
+                                  for name in ("aatrox_w", "ahri_q", "ahri_e", "jayce_q")])
     closing = -(x*dx + y*dy)
     return np.any(danger & (closing > 0) & (closing < 300/radius) & (abs(x*dy-y*dx) < width + 70/radius), axis=1)
 
 
 def pivot_orb(obs, target, radius):
-    kind, x, y, turning = projectile_fields(obs, "own", "kind", "x", "y", "returning")
-    returning = (np.rint(7*kind) == 2) & (turning > .5)
+    x, y, turning = entity_feat(obs, "rel_x", "rel_y", "returning")
+    returning = entity_kind(obs, "own", "projectile:ahri_q") & (turning > .5)
     active = returning.any(axis=1)
-    turns = np.zeros(len(obs), dtype=np.int32)
+    turns = np.zeros(len(target), dtype=np.int32)
     pivot = np.zeros_like(active)
     if not active.any():
         return pivot, turns
@@ -133,22 +152,22 @@ def pivot_orb(obs, target, radius):
         delta = to_enemy-np.clip(projection, 0, 1)[..., None]*path
         return np.linalg.norm(delta, axis=-1)
 
-    center = radius*obs[rows][:, [FIELDS["center_x"], FIELDS["center_y"]]][:, None, :]
+    center = radius*np.stack((feature(obs, "center_x")[rows], feature(obs, "center_y")[rows]), axis=-1)[:, None, :]
     radial = 500*DIRECTIONS[None, :, :] - center
     clipped = center + radial*np.minimum(1., (radius-65)/np.maximum(np.linalg.norm(radial, axis=-1, keepdims=True), 1e-7))
     candidate = error(clipped)
-    # A zero direction follows the active move in the native dash handler.
-    moving = np.any(obs[rows][:, [FIELDS[name] for name in ("move_dx", "move_dy", "move_x", "move_y")]], axis=1)
-    candidate[moving, 0] = np.inf
     best = candidate.argmin(axis=1)
     turns[rows] = best
     pivot[rows] = (error(0.)[:, 0] > 100) & (candidate[np.arange(len(rows)), best] < 85)
     return pivot, turns
 
 
-def aim_through_gate(obs, target, radius):
-    gate = radius*obs[:, [FIELDS["own_gate_x"], FIELDS["own_gate_y"]]]
-    normal = obs[:, [FIELDS["own_gate_dx"], FIELDS["own_gate_dy"]]]
+def aim_through_gate(obs, target, radius, gate_mask):
+    slot = gate_mask.argmax(1)
+    rows = np.arange(len(target))
+    x, y, dx, dy = entity_feat(obs, "rel_x", "rel_y", "dir_x", "dir_y")
+    gate = radius*np.stack((x[rows, slot], y[rows, slot]), axis=-1)
+    normal = np.stack((dx[rows, slot], dy[rows, slot]), axis=-1)
     denom = normal @ DIRECTIONS.T
     travel = np.divide((gate*normal).sum(-1)[:, None], denom, where=abs(denom) > 1e-6,
                        out=np.full_like(denom, -1.))
@@ -156,16 +175,15 @@ def aim_through_gate(obs, target, radius):
     crosses = (travel >= 0) & (travel <= 1050) & (np.linalg.norm(offset, axis=-1) <= 172)
     forward = target @ DIRECTIONS.T
     error = abs(target[:, :1]*DIRECTIONS[:, 1] - target[:, 1:]*DIRECTIONS[:, 0])
-    boosted = crosses & (forward > 0) & (error <= 230) & (obs[:, FIELDS["own_gate"]] > .5)[:, None]
+    boosted = crosses & (forward > 0) & (error <= 230) & gate_mask.any(1)[:, None]
     return boosted.any(axis=1), np.where(boosted, error, np.inf).argmin(axis=1)
 
 
 def specialist_actions(champion, name, obs, legal, key, radius):
-    result = np.zeros((len(obs), 3), dtype=np.int32)
+    result = np.zeros((len(legal), 3), dtype=np.int32)
 
-    def f(name, default=0.):
-        index = FIELDS.get(name, obs.shape[1])
-        return obs[:, index] if index < obs.shape[1] else np.full(len(obs), default)
+    def f(name):
+        return feature(obs, name)
 
     def use(cmd, condition, angle=0, length=0):
         rows = (result[:, 0] == Cmd.NOOP) & legal[:, cmd] & condition
@@ -173,22 +191,19 @@ def specialist_actions(champion, name, obs, legal, key, radius):
         result[:, 1] = np.where(rows, angle, result[:, 1])
         result[:, 2] = np.where(rows, length, result[:, 2])
 
-    def direction(x, y):
-        return np.rint(np.arctan2(y, x) * 16 / (2 * np.pi)).astype(int) % 16
-
     d = f("distance") * radius
     own_hp, enemy_hp = f("own_hp"), f("enemy_hp")
-    cast, enemy_cast = np.rint(7*f("own_cast")), np.rint(7*f("enemy_cast"))
+    cast, enemy_cast = f("own_cast_cmd"), f("enemy_cast_cmd")
     ready = (cast == Cmd.NOOP) & (f("own_aa_windup") == 0)
     can_hit = ready & (f("enemy_untargetable") == 0)
     threat = (enemy_cast != Cmd.NOOP) & (f("enemy_cast_left") > .06) & (d < 575)
     if champion in ("ahri", "camille"):
         threat |= incoming_skill(obs, radius)
     defensive = name in ("ReactiveCounter", "KiteAndAA")
-    lateral = np.where(key % 2, 4, 12)
+    lateral = np.where(key % 2, LEFT, RIGHT)
     target = np.stack((d + f("enemy_vx")*85, f("enemy_vy")*85), axis=-1)
     aim = direction(target[:, 0], target[:, 1])
-    range_aa = f("seat_own_attack_range") * radius
+    range_aa = f("own_attack_range") * radius
     spacing = range_aa*.85
 
     if champion == "darius":
@@ -207,7 +222,7 @@ def specialist_actions(champion, name, obs, legal, key, radius):
         use(Cmd.W, can_hit & (d < range_aa + 35) & (fury | (f("own_aa_cd") > .20)))
         use(Cmd.ATTACK, can_hit & fury & (d < range_aa))
         use(Cmd.Q, can_hit & (d < 320) & ((d > range_aa) | (f("own_aa_cd") > .12)))
-        use(Cmd.E, can_hit & e2 & (defensive | (own_hp < .32)) & (d < 330), np.where(own_hp < .32, 8, lateral), 1)
+        use(Cmd.E, can_hit & e2 & (defensive | (own_hp < .32)) & (d < 330), np.where(own_hp < .32, BACK, lateral), 1)
         use(Cmd.E, can_hit & ~e2 & (d > range_aa) & (d < 505), aim, 1)
         use(Cmd.E, can_hit & e2 & fury & (d < 450), aim, 1)
     elif champion == "camille":
@@ -232,8 +247,9 @@ def specialist_actions(champion, name, obs, legal, key, radius):
         spacing = 540
     elif champion == "jayce":
         hammer = f("own_form") > .5
-        gate = f("own_gate") > 0
-        boosted, gate_aim = aim_through_gate(obs, target, radius)
+        gate_mask = entity_kind(obs, "own", "zone:jayce_gate")
+        gate = gate_mask.any(1)
+        boosted, gate_aim = aim_through_gate(obs, target, radius, gate_mask)
         close = (d < 300) | ((d < 590) & (enemy_hp < .25))
         use(Cmd.R, ready & ((~hammer & close) | (hammer & (d > 630))))
         use(Cmd.W, can_hit & (d < np.where(hammer, 340, range_aa)) & (hammer | (f("own_w_charges") == 0)))
@@ -243,7 +259,7 @@ def specialist_actions(champion, name, obs, legal, key, radius):
         use(Cmd.E, can_hit & hammer & (d < 245) & (defensive | threat | (own_hp < .35) | (f("own_w_cd") > .7)), aim)
         spacing = np.where(hammer, range_aa*.85, 485)
     else:
-        visible = f("enemy_visible", 1.) > .5
+        visible = f("enemy_visible") > .5
         can_hit &= visible
         pressured = threat | (visible & (d < 380) & (own_hp < .65))
         disabled = ((f("enemy_cc") + f("enemy_stun") + f("enemy_charm") + f("enemy_fear")
@@ -260,33 +276,33 @@ def specialist_actions(champion, name, obs, legal, key, radius):
             use(Cmd.Q, can_hit & (d < 530), aim)
             use(Cmd.E, can_hit & (d > 300) & (d < 790), aim, 1)
             spacing = np.where(empowered, range_aa*.8, 445)
-            use(Cmd.MOVE, ready & visible & ~empowered & (d < 475) & (f("own_q_cd") > .6), 8)
+            use(Cmd.MOVE, ready & visible & ~empowered & (d < 475) & (f("own_q_cd") > .6), BACK)
         elif champion == "hwei":
-            book = np.rint(f("own_hwei_book")).astype(int)
+            book = f("own_hwei_book")
             opened = book == 0
             disaster, serenity, torment = book == 1, book == 2, book == 3
-            use(Cmd.W, serenity & pressured, 8)
+            use(Cmd.W, serenity & pressured)
             use(Cmd.E, serenity & ~pressured, aim)
             use(Cmd.Q, serenity, aim)
-            use(Cmd.W, disaster & can_hit & (d < 1340) & ((d > 780) | disabled | (enemy_hp < .3)), aim)
+            use(Cmd.W, disaster & can_hit & (d < 1340) & ((d > 780) | disabled | (enemy_hp < .3)), aim, landing(target[:, 0], 1900))
             use(Cmd.Q, disaster & can_hit & (d < 780), aim)
             use(Cmd.E, disaster & can_hit & (d < 820), aim, 1)
             use(Cmd.Q, torment & can_hit & (d < 800), aim)
-            use(Cmd.W, torment & can_hit & (d < 895), aim)
-            use(Cmd.E, torment & can_hit & (d < 800), aim, 1)
+            use(Cmd.W, torment & can_hit & (d < 895), aim, landing(target[:, 0], 900))
+            use(Cmd.E, torment & can_hit & (d < 800), aim, landing(target[:, 0], 800))
             use(Cmd.R, ~opened)
-            use(Cmd.R, opened & can_hit & (d < 1240) & (disabled | (enemy_hp < .65)))
+            use(Cmd.R, opened & can_hit & (d < 1240) & (disabled | (enemy_hp < .65)), aim)
             use(Cmd.W, opened & ready & (pressured | (f("own_resource") < .36)))
             use(Cmd.E, opened & can_hit & (d < 880), aim, 1)
             use(Cmd.Q, opened & can_hit & (d < 1310), aim)
             spacing = 640
         elif champion == "syndra":
             held = f("own_w_charges") > 0
-            sphere = np.logical_or.reduce([f(f"own_world_object_{i}_kind") > 0 for i in range(4)])
+            sphere = entity_kind(obs, "own", "world_object:syndra_sphere").any(1)
             use(Cmd.R, can_hit & (d < 665) & (enemy_hp < np.where(sphere, .53, .33)))
-            use(Cmd.W, can_hit & held & (d < 930), aim)
+            use(Cmd.W, can_hit & held & (d < 930), aim, landing(target[:, 0], 950))
             use(Cmd.E, can_hit & sphere & (f("own_q_cd") < .9) & (d < 1125), aim, 1)
-            use(Cmd.Q, can_hit & (d < 785), aim)
+            use(Cmd.Q, can_hit & (d < 785), aim, landing(target[:, 0], 800))
             use(Cmd.E, can_hit & pressured & (d < 685), aim, 1)
             use(Cmd.W, can_hit & sphere & (d < 900), aim)
             spacing = 655
@@ -294,18 +310,18 @@ def specialist_actions(champion, name, obs, legal, key, radius):
             channel = f("own_channel")
             use(Cmd.W, (channel > 0) & (channel < .55), aim)
             use(Cmd.Q, can_hit & marked & (d < 595), aim)
-            use(Cmd.E, can_hit & e2 & (d < 765), aim, 1)
-            use(Cmd.R, can_hit & (d < 970) & ~marked & ((d > 420) | (enemy_hp < .6)))
+            use(Cmd.E, can_hit & e2 & (d < 765), aim, np.searchsorted((.25,.45,.665,.89), (target[:, 0]+80)/775))
+            use(Cmd.R, can_hit & (d < 970) & ~marked & ((d > 420) | (enemy_hp < .6)), aim)
             use(Cmd.W, can_hit & pressured & (d < 740), aim)
-            use(Cmd.E, can_hit & (d > 260) & (d < 735), aim, 0)
+            use(Cmd.E, can_hit & (d > 260) & (d < 735), aim, np.searchsorted((.25,.45,.665,.89), target[:, 0]*.5/775))
             use(Cmd.Q, can_hit & (d > range_aa) & (d < 580), aim)
         elif champion == "ekko":
             rewind = f("own_ekko_4s_heal") > .035
             use(Cmd.R, ready & (own_hp < np.where(rewind, .43, .22)))
             use(Cmd.ATTACK, can_hit & e2)
-            use(Cmd.W, can_hit & (d < 920) & ((d < 470) | disabled), aim)
+            use(Cmd.W, can_hit & (d < 920) & ((d < 470) | disabled), aim, landing(target[:, 0], 1600))
             use(Cmd.Q, can_hit & (d < 990), aim)
-            use(Cmd.E, can_hit & ~e2 & (d > range_aa) & (d < 680), aim, 1)
+            use(Cmd.E, can_hit & ~e2 & (d > range_aa) & (d < 680), aim, FARTHEST)
         elif champion == "talon":
             stealth = f("own_stealth") > 0
             near_wall = f("boundary") * radius < 250
@@ -316,7 +332,7 @@ def specialist_actions(champion, name, obs, legal, key, radius):
             use(Cmd.E, ready & near_wall & ((d > 590) | (pressured & (own_hp < .4))),
                 np.where(own_hp < .4, lateral, aim), 1)
         else:  # Zed
-            shadow = (f("own_w_charges") > 0) | (f("own_w_cd") > .2)
+            shadow = entity_kind(obs, "own", "world_object:zed_shadow_w").any(1)
             death_mark = f("own_r_charges") > 0
             use(Cmd.R, can_hit & (d < 610) & ~death_mark & (enemy_hp < .67))
             use(Cmd.R, ready & death_mark & (own_hp < .27))
@@ -326,8 +342,8 @@ def specialist_actions(champion, name, obs, legal, key, radius):
             use(Cmd.W, ready & shadow & ((pressured & (own_hp < .32)) | (visible & (enemy_hp < .24) & (d > 375))), aim)
         use(Cmd.MOVE, ~visible & ready, lateral)
 
-    use(Cmd.FLASH, ready & threat & (own_hp < .28), lateral, 1)
+    use(Cmd.FLASH, ready & threat & (own_hp < .28), lateral, FARTHEST)
     use(Cmd.ATTACK, can_hit)
-    move = np.where(d > spacing + 55, 0, np.where(d < spacing - 60, 8, lateral))
+    move = np.where(d > spacing + 55, 0, np.where(d < spacing - 60, BACK, lateral))
     use(Cmd.MOVE, f("own_aa_windup") == 0, np.where(threat & defensive, lateral, move))
     return result

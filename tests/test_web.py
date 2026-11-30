@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 import pytest
 import torch
 
-from ataraxos.arena import CHAMPIONS, OBS_SIZE, Cmd, Duel, load_champion, load_spec
+from ataraxos.arena import CHAMPIONS, Cmd, Duel, load_champion, load_spec
 from ataraxos.artifacts import save, write_json
 from ataraxos.learning import Recipe
 from ataraxos.policy import Policy
@@ -88,13 +88,11 @@ def webgl_pixels(canvas):
 @pytest.fixture(scope="module")
 def checkpoint():
     torch.set_num_threads(1)
-    legacy_spec = load_spec()
-    legacy_spec.pop("champion")
-    trainer = Trainer(Recipe(width=16, envs=1), legacy_spec, "cpu", 42)
+    trainer = Trainer(Recipe(width=16, entity_dim=16, envs=1), load_spec(), "cpu", 42)
     with torch.no_grad():
-        trainer.ema.actor.weight.zero_()
-        trainer.ema.actor.bias.zero_()
-        trainer.ema.actor.bias[0] = 99
+        trainer.ema.actor.command.weight.zero_()
+        trainer.ema.actor.command.bias.zero_()
+        trainer.ema.actor.command.bias[0] = 99
     dest = Path(RUNS)/"smoke"/"policy.pt"
     save(dest, trainer.policy_payload())
     yield "smoke/policy.pt"
@@ -168,7 +166,9 @@ def test_http_ws_protocol(checkpoint):
                 async with session.get(URL + "/api/replay", params={"id":key}) as resp:
                     replay = await resp.json()
                     assert replay["frames"][-1]["players"][0]["r_left"] > 0
-                    assert replay["frames"][-1]["policy"][1]["win"] is not None
+                    policy = replay["frames"][-1]["policy"][1]
+                    assert 0 <= policy["win"] <= 1
+                    assert policy["dir"] is None and policy["dist"] is None
                     assert all(f["tick"] == i for i,f in enumerate(replay["frames"]))
                 await ws.send_json(dict(type="start", opponent=checkpoint, temperature=0, seed=42))
                 for _ in range(40):
@@ -185,15 +185,15 @@ def test_http_ws_protocol(checkpoint):
 
 @pytest.fixture
 def jayce_checkpoint(checkpoint):
-    cfg = Recipe(width=16)
-    model = Policy(cfg.width, cfg.layers, cfg.auxiliary_weight>0, cfg.aim_bias)
+    cfg = Recipe(width=16, entity_dim=16)
+    model = Policy(cfg.width, cfg.layers, cfg.auxiliary_weight>0, cfg.aim_bias, cfg.entity_dim)
     with torch.no_grad():
-        model.actor.weight.zero_()
-        model.actor.bias.zero_()
-        model.actor.bias[0] = 99
+        model.actor.command.weight.zero_()
+        model.actor.command.bias.zero_()
+        model.actor.command.bias[0] = 99
     key = "smoke/jayce-policy.pt"
     path = Path(RUNS)/key
-    save(path, dict(version=CHECKPOINT_VERSION, kind="mirror-policy", update=0, obs_size=OBS_SIZE,
+    save(path, dict(version=CHECKPOINT_VERSION, kind="mirror-policy", update=0,
                     ema=model.state_dict(), config=asdict(cfg), spec=load_champion("jayce"), champions=["jayce"]))
     yield key
     path.unlink(missing_ok=True)

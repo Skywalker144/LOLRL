@@ -1,6 +1,5 @@
 // Included by arena.cpp after Game::Combat so all kits share the same damage and control queue.
 namespace {
-enum MageSpell { QSlot = 0, WSlot, ESlot, RSlot, QQSlot = 7, QWSlot, QESlot, WQSlot, WWSlot, WESlot, EQSlot, EWSlot, EESlot };
 enum SphereStage { SphereGround, SphereForming, SphereHeld, SphereThrown };
 constexpr double hwei_ew_acceleration = 2100.;
 constexpr double hwei_ew_max_speed = 2100.;
@@ -93,13 +92,7 @@ void Game::cast_mage(int i, const Action& action, double t) {
         }
     }
     const auto& spell = kit.abilities[slot];
-    const auto& viewed = delayed().p[1-i];
-    double distance = action.distance;
-    if (!action.point) {
-        double fallback = spell.range*.6;
-        distance = visible(1-i,viewed,history_now()) ? (viewed.pos-p.pos).dot(action.dir) : fallback;
-    }
-    Vec goal = clamp(i,p.pos+action.dir*std::clamp(distance,0.,spell.range));
+    Vec goal = clamp(i,p.pos+action.dir*std::clamp(action.distance,0.,spell.range));
     if (id == ChampionId::Syndra && command == W) {
         auto& objects = current.objects[i];
         auto held = std::find_if(objects.begin(),objects.end(),[&](const auto& object) {
@@ -146,8 +139,7 @@ void Game::cast_mage(int i, const Action& action, double t) {
     p.cast_variant = slot;
 
     if (id == ChampionId::Ekko && command == E) {
-        double dash_distance = action.point ? std::clamp(action.distance,0.,spell.range)
-                                            : (action.dist_index ? spell.range : spell.range*.62);
+        double dash_distance = std::clamp(action.distance,0.,spell.range);
         apply_dash(i,p.pos+action.dir*dash_distance,spell.speed,OrdinaryDash,t);
         p.e_window = p.aa_boost_end = t+spell.duration;
         p.aa_boost = 1;
@@ -178,7 +170,7 @@ void Game::cast_mage(int i, const Action& action, double t) {
             pool->next = t+.25;
     }
     if (spell.cast > 0 && !mage_travel(id,slot,command)) p.motion = NOOP;
-    if (id != ChampionId::Ekko || command != R) p.face = action.dir;
+    if (action.dir_index >= 0) p.face = action.dir;
 }
 
 void Game::mage_passive(int i, Combat& combat, double& magic, int source) {
