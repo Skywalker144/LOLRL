@@ -395,7 +395,7 @@ def render(run):
     folder = run/"plots"
     fig, ax = figure(3, 4, "训练诊断")
     columns = (
-        ("损失", (("loss", "总损失"), ("policy_loss", "策略"), ("value_bce", "价值 BCE"), ("aux_loss", "辅助"))),
+        ("损失", (("loss", "总损失"), ("policy_loss", "策略"), ("value_bce", "价值 BCE"), ("aux_hp", "血量辅助"), ("aux_belief", "信念辅助"), ("priv_value_bce", "特权价值 BCE"))),
         ("锚定 KL", (("anchor_kl", "实际 KL"),)),
         ("磁铁 KL", (("magnet_cmd", "指令"), ("magnet_dir", "方向"), ("magnet_dist", "距离"))),
         ("RIPO / PPO 概率比裁剪率", (("clip_move", "空闲 / 移动"), ("clip_skill", "普攻 / 技能"))),
