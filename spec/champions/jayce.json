@@ -88,8 +88,6 @@
   },
   "flash": {
     "cooldown": 300,
-    "short": 220,
-    "long": 400,
     "max": 400
   },
   "hammer_q": {
