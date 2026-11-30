@@ -5,7 +5,7 @@ import time
 
 import numpy as np
 
-from .arena import Batch, load_spec
+from .arena import NUM_CMDS, NUM_DIRS, NUM_DISTS, Batch, load_spec
 
 
 def main():
@@ -17,7 +17,7 @@ def main():
     rng = np.random.default_rng(2026)
     for threads in args.threads:
         batch = Batch(load_spec(), args.envs, seed=26, threads=threads)
-        commands = rng.integers(0, [8, 16, 2], (16, args.envs, 2, 3), dtype=np.int32)
+        commands = rng.integers(0, [NUM_CMDS, NUM_DIRS, NUM_DISTS], (16, args.envs, 2, 3), dtype=np.int32)
         for a in commands:
             batch.observe()
             batch.advance(a)
