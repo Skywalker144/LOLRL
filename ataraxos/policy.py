@@ -8,7 +8,7 @@ from torch.nn import functional as F
 from torch.nn.utils.rnn import PackedSequence
 from torch.utils.checkpoint import checkpoint
 
-from .arena import CHAMPIONS, FIELDS, NUM_CMDS, NUM_DIRS, NUM_DISTS, NUM_ENTITY_KINDS, OBS_NAMES
+from .arena import CHAMPIONS, Cmd, FIELDS, NUM_CMDS, NUM_DIRS, NUM_DISTS, NUM_ENTITY_KINDS, OBS_NAMES
 
 FIGHTER_CARDINALITIES = (len(CHAMPIONS), 4, NUM_CMDS, 3, 2, 4, 5, 2)
 ENTITY_CARDINALITIES = (4, NUM_ENTITY_KINDS, 2)
@@ -169,28 +169,26 @@ class Auxiliary(NamedTuple):
 class ActionHead(nn.Module):
     def __init__(self, width, aim_bias):
         super().__init__()
-        dim = max(16, width // 4)
+        dim = max(32, width // 2)
         self.command = nn.Linear(width, NUM_CMDS)
-        self.base = nn.Linear(width, dim)
+        self.direction = nn.Linear(width, NUM_CMDS * NUM_DIRS)
+        self.dist_base = nn.Linear(width, dim)
         self.cmd_emb = nn.Embedding(NUM_CMDS, dim)
         self.dir_emb = nn.Embedding(NUM_DIRS, dim)
-        self.dir_mlp = nn.Sequential(nn.Linear(dim, dim), nn.GELU(approximate="tanh"))
-        self.dir_out = nn.Linear(dim, NUM_DIRS)
         self.dir_geometry = nn.Linear(2, dim, bias=False)
         self.dist_mlp = nn.Sequential(nn.Linear(dim, dim), nn.GELU(approximate="tanh"), nn.Linear(dim, NUM_DISTS))
         offsets = torch.arange(NUM_DIRS) * (math.tau / NUM_DIRS)
         self.register_buffer("geometry", torch.stack((offsets.cos(), offsets.sin()), dim=-1))
-        for layer in (self.command, self.dir_out, self.dist_mlp[-1]):
+        for layer in (self.command, self.direction, self.dist_mlp[-1]):
             nn.init.normal_(layer.weight, std=.01)
             nn.init.zeros_(layer.bias)
         with torch.no_grad():
-            self.dir_out.bias.copy_(self.geometry[:, 0] * aim_bias)
+            bias = self.direction.bias.unflatten(0, (NUM_CMDS, NUM_DIRS))
+            bias[Cmd.Q:].copy_(self.geometry[:, 0] * aim_bias)
 
     def first_two(self, trunk):
-        base = self.base(trunk)
-        conditioned = base[..., None, :] + self.cmd_emb.weight.to(base.dtype)
-        direction = self.dir_out(conditioned + self.dir_mlp(conditioned))
-        return self.command(trunk).float(), direction.float(), base
+        direction = self.direction(trunk).unflatten(-1, (NUM_CMDS, NUM_DIRS))
+        return self.command(trunk).float(), direction.float(), self.dist_base(trunk)
 
     def distance(self, base, cmd, direction):
         conditioned = (base + self.cmd_emb(cmd).to(base.dtype) + self.dir_emb(direction).to(base.dtype)
@@ -283,6 +281,29 @@ def logs(logits, legal):
                         F.log_softmax(logits.distance.float(), dim=-1))
 
 
+def mix_magnets(references, legal, *, reverse):
+    """Mix normalized references with distance evaluated at the sampled pair."""
+    if len(references) == 1:
+        return references[0]
+    cmd, direction, distance = (torch.stack(heads) for heads in zip(*references))
+    if reverse:
+        return logs(ActionLogits(cmd.mean(0), direction.mean(0), distance.mean(0)), legal)
+
+    log_count = math.log(len(references))
+    cmd_total = torch.logsumexp(cmd, dim=0)
+    # Condition the command/direction joint mixture on its command marginal.
+    has_mass = legal & cmd_total.isfinite()
+    posterior = cmd - cmd_total.masked_fill(~has_mass, 0.)
+    posterior = posterior.masked_fill(~has_mass, -log_count)
+    return logs(ActionLogits(cmd_total - log_count,
+                             torch.logsumexp(posterior[..., None] + direction, dim=0),
+                             torch.logsumexp(distance, dim=0) - log_count), legal)
+
+
+def entropy(log_probs):
+    return -(log_probs.exp() * log_probs).sum(-1)
+
+
 def logp_heads(distributions, action, obs):
     cmd, direction, distance = action.long().unbind(-1)
     active = torch.stack((torch.ones_like(cmd, dtype=torch.bool),
@@ -299,7 +320,9 @@ def logp(distributions, action, obs):
 
 def chain_kl(source, target, uses_dir, sampled_distance):
     def kl(a, b):
-        return (a.exp() * (a - b)).sum(-1)
+        log_ratio = (a - b).masked_fill(a.isneginf(), 0.)
+        # Roundoff can make the categorical KL slightly negative near equality.
+        return (a.exp() * log_ratio).sum(-1).clamp_min(0.)
 
     return (kl(source.cmd, target.cmd),
             (source.cmd.exp() * uses_dir * kl(source.direction, target.direction)).sum(-1),
@@ -317,17 +340,16 @@ def divergence(current, old, obs, action, magnet=None, magnet_mode="uniform"):
     uses_dir = obs["uses_dir"]
     sampled_distance = chosen(obs["uses_dist"], action[..., 0].long())
 
-    def entropy(a):
-        return -(a.exp() * a).sum(-1)
-
     ent = (entropy(current.cmd), (current.cmd.exp() * uses_dir * entropy(current.direction)).sum(-1),
            sampled_distance * entropy(current.distance))
     anchor = sum(chain_kl(current, old, uses_dir, sampled_distance))
     if magnet_mode == "uniform":
         regularizer = uniform_divergence(current.cmd, obs, ent, sampled_distance)
-    elif magnet_mode == "emagnet_fwd":
+    elif magnet is None:
+        regularizer = tuple(torch.zeros_like(e) for e in ent)
+    elif magnet_mode in ("emagnet_fwd", "window_fwd"):
         regularizer = chain_kl(magnet, current, uses_dir, sampled_distance)
-    elif magnet_mode == "emagnet_rev":
+    elif magnet_mode in ("emagnet_rev", "window_rev"):
         regularizer = chain_kl(current, magnet, uses_dir, sampled_distance)
     else:
         raise ValueError(f"Unknown magnet mode {magnet_mode!r}")

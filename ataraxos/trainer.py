@@ -11,13 +11,14 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from .arena import (ACTION_FIELDS, ENCODER_FIELDS, ENTITY_FIELDS, FIELDS, Batch, CHAMPIONS, METRICS,
+from .arena import (ACTION_FIELDS, ENCODER_FIELDS, ENTITY_FIELDS, FIELDS, Batch, CHAMPIONS, Cmd, METRICS,
                     NUM_CMDS, NUM_DIRS, NUM_DISTS, OBS_SHAPES, SEAT_METRICS, entity_limit, select_obs,
                     spec_champions)
 from .learning import Recipe, auxiliary_targets, lambda_returns, masked_mean, objective, segments
-from .policy import ActionLogits, Policy, PrivilegedCritic, reset_hidden
+from .policy import (ActionLogits, Policy, PrivilegedCritic, chosen, command_row, entropy, logs, mix_magnets,
+                     reset_hidden)
 
-CHECKPOINT_VERSION = 4
+CHECKPOINT_VERSION = 5
 HP_DIFF = METRICS.index("hp_diff")
 DURATION_IDX = METRICS.index("duration")
 KILL_IDX = METRICS.index("kill")
@@ -113,7 +114,7 @@ def _restore_prefix(target, encoded, age):
 class Rollout:
     obs: dict[str, torch.Tensor]
     logits: ActionLogits
-    mag_logits: ActionLogits | None
+    mag_logits: ActionLogits | None  # Already normalized over legal actions.
     privileged: dict[str, torch.Tensor] | None
     belief: torch.Tensor | None
     belief_cast: torch.Tensor | None
@@ -142,13 +143,17 @@ class Trainer:
         self.batch = Batch(spec, cfg.envs, seed, cfg.threads)
         self.net = Policy(cfg.width, cfg.layers, cfg.auxiliary_weight > 0, cfg.aim_bias, cfg.entity_dim).to(self.device)
         self.ema = deepcopy(self.net).eval().requires_grad_(False)
-        self.magnet = None if cfg.magnet_mode == "uniform" else deepcopy(self.ema)
+        self.magnet = deepcopy(self.ema) if cfg.magnet_mode.startswith("emagnet_") else None
+        self.magnet_ready = False
+        self.magnet_window: list[Policy] = []
+        self.h_mag_window: list[torch.Tensor] = []
         self.critic = PrivilegedCritic(cfg.critic_width, cfg.layers, cfg.entity_dim).to(self.device) if cfg.privileged_critic else None
         self.optimizer = self.make_optimizer(self.net, cfg.lr)
         self.critic_optimizer = self.make_optimizer(self.critic, cfg.lr * cfg.critic_lr_scale) if self.critic else None
         self.forward = torch.compile(self.net, dynamic=True) if cfg.compile else self.net
         self.update = 0
         self.grad_steps = 0
+        self.lr_scale = 1.0
         self.size = cfg.envs * 2
         self.steps = cfg.chunk * cfg.chunks
         a = (spec if isinstance(spec, dict) else spec[0])["arena"]
@@ -169,6 +174,8 @@ class Trainer:
         self.active_models = {}
         self.snapshot()
         self.assign(np.arange(cfg.envs))
+        if cfg.magnet_warmup == 0:
+            self.refresh(capture_magnet=True)
 
     def make_optimizer(self, model, lr):
         return torch.optim.AdamW(model.parameters(), lr=lr, fused=self.device.type == "cuda")
@@ -299,7 +306,10 @@ class Trainer:
         t, s = self.steps, self.size
         o = self.observation_storage((t, s), ACTOR_FIELDS)
         logits = self.logits_storage(t, s)
-        mag_logits = self.logits_storage(t, s) if self.magnet else None
+        use_ema_magnet = self.magnet is not None and self.magnet_ready
+        magnet_models = [self.magnet] if use_ema_magnet else self.magnet_window
+        magnet_hidden = [self.h_mag] if use_ema_magnet else self.h_mag_window
+        mag_logits = self.logits_storage(t, s) if magnet_models else None
         privileged = self.observation_storage((t, s), CRITIC_FIELDS) if self.critic else None
         belief = torch.empty((t, s, *OBS_SHAPES["belief_target"]), device=self.device) if self.net.aux else None
         belief_cast = torch.empty((t, s), device=self.device, dtype=torch.uint8) if self.net.aux else None
@@ -339,9 +349,14 @@ class Trainer:
             orders, prop, v, self.h = self.inference(obs, self.h, groups)
             actions[k] = orders
             with self.amp():
-                if self.magnet:
-                    trunk, _, _, self.h_mag = self.magnet(select_obs(o, slice(k, k+1)), self.h_mag, auxiliary=False)
-                    reference = self.magnet.action_logits(trunk, orders[None])
+                if magnet_models:
+                    magnet_obs = select_obs(obs, None)
+                    references = []
+                    for j, model in enumerate(magnet_models):
+                        trunk, _, _, magnet_hidden[j] = model(magnet_obs, magnet_hidden[j], auxiliary=False)
+                        references.append(logs(model.action_logits(trunk, orders[None]), magnet_obs["legal_cmd"]))
+                    reference = mix_magnets(references, magnet_obs["legal_cmd"],
+                                            reverse=self.cfg.magnet_mode == "window_rev")
                     for dest, src in zip(mag_logits, reference):
                         dest[k] = src[0]
                 if self.critic:
@@ -368,14 +383,16 @@ class Trainer:
             if done.any():
                 ended = self.tensor(d)
                 self.h = reset_hidden(self.h, ended)
-                if self.magnet:
-                    self.h_mag = reset_hidden(self.h_mag, ended)
+                for j, hidden in enumerate(magnet_hidden):
+                    magnet_hidden[j] = reset_hidden(hidden, ended)
                 if self.critic:
                     self.h_critic = reset_hidden(self.h_critic, ended)
                 self.age[d] = 0
                 self.record_results(done, outcome)
                 self.assign(np.flatnonzero(done))
                 groups = self.actor_groups()
+        if use_ema_magnet:
+            self.h_mag = magnet_hidden[0]
         if self.critic:
             immediate = self.observation(self.batch.observe_privileged(), CRITIC_FIELDS)
             with self.amp():
@@ -401,6 +418,40 @@ class Trainer:
                        ends, learner_t, self.tensor(keep), torch.stack(h0),
                        torch.stack(critic_h0) if critic_h0 else None,
                        np.concatenate(tactic) if tactic else np.empty((0, len(METRICS))), roster)
+
+    @staticmethod
+    @torch.no_grad()
+    def action_diagnostics(rollout):
+        cmd, _, dist = rollout.actions.long().unbind(-1)
+        dir_active = rollout.learner & chosen(rollout.obs["uses_dir"], cmd)
+        move_dir = dir_active & (cmd == Cmd.MOVE)
+        skill_dir = dir_active & (cmd != Cmd.MOVE)
+        dist_active = rollout.learner & chosen(rollout.obs["uses_dist"], cmd)
+        dir_entropy = entropy(F.log_softmax(command_row(rollout.logits.direction, cmd), dim=-1))
+        dist_entropy = entropy(F.log_softmax(rollout.logits.distance, dim=-1))
+        sums = torch.stack(((dir_entropy * move_dir).sum(), (dir_entropy * skill_dir).sum(),
+                            (dist_entropy * dist_active).sum()))
+        counts = torch.stack((move_dir.sum(), skill_dir.sum(), dist_active.sum()))
+        # Fixed bins keep histogram counting on-device until the single transfer.
+        bins = torch.where(dist_active & (cmd == Cmd.E), dist,
+                           torch.where(dist_active & (cmd == Cmd.FLASH), dist + NUM_DISTS, 2 * NUM_DISTS))
+        hist = (bins.flatten()[:, None] == torch.arange(2 * NUM_DISTS, device=cmd.device)).sum(0)
+        move_sum, skill_sum, dist_sum, move_count, skill_count, dist_count, *hist_values = torch.cat(
+            (sums.double(), counts, hist)).tolist()
+        hist_values = list(map(int, hist_values))
+        e_hist, flash_hist = hist_values[:NUM_DISTS], hist_values[NUM_DISTS:]
+
+        def mean_distance(counts):
+            count = sum(counts)
+            return sum(i * n for i, n in enumerate(counts)) / ((NUM_DISTS - 1) * count) if count else None
+
+        dir_count = move_count + skill_count
+        return dict(cond_entropy_dir=(move_sum + skill_sum) / dir_count if dir_count else None,
+                    cond_entropy_move_dir=move_sum / move_count if move_count else None,
+                    cond_entropy_skill_dir=skill_sum / skill_count if skill_count else None,
+                    cond_entropy_dist=dist_sum / dist_count if dist_count else None,
+                    e_dist_mean=mean_distance(e_hist), flash_dist_mean=mean_distance(flash_hist),
+                    e_dist_hist=e_hist)
 
     @torch.no_grad()
     def _roster_summary(self, obs, logits, actions, values, target, learner_mask, finished_matches):
@@ -478,21 +529,48 @@ class Trainer:
             yield self.tensor(group), lengths, int(lengths[-1])
 
     @torch.no_grad()
-    def refresh(self):
+    def refresh(self, *, capture_magnet=False):
         """Recompute recurrent states in their updated networks' hidden spaces."""
         def prefix_at(prefix, seats, steps):
             return {key: field[seats, :steps].transpose(0, 1) for key, field in prefix.items()}
 
+        new_snapshot = None
+        if capture_magnet and self.update >= self.cfg.magnet_warmup:
+            if self.magnet is not None and not self.magnet_ready:
+                self.magnet.load_state_dict(self.ema.state_dict())
+                self.magnet_ready = True
+            elif (self.cfg.magnet_mode.startswith("window_")
+                  and (self.update - self.cfg.magnet_warmup) % self.cfg.magnet_interval == 0):
+                new_snapshot = deepcopy(self.ema).eval().requires_grad_(False)
+                self.magnet_window.append(new_snapshot)
+                self.h_mag_window.append(new_snapshot.initial(self.size, self.device))
+                if len(self.magnet_window) > self.cfg.magnet_window:
+                    self.magnet_window.pop(0)
+                    self.h_mag_window.pop(0)
+                self.magnet_ready = True
+
         idx = np.flatnonzero((self.age > 0) & (self.assignment.reshape(-1) == -1))
+        ema_active = self.magnet is not None and self.magnet_ready
         with self.amp():
             for gpu, lengths, steps in self.prefix_groups(idx):
                 self.h[:, :, gpu] = self.net.rehydrate(prefix_at(self.prefix, gpu, steps), lengths)
-            if self.magnet or self.critic:
+            if ema_active or new_snapshot or self.critic:
                 for gpu, lengths, steps in self.prefix_groups(np.flatnonzero(self.age > 0)):
-                    if self.magnet:
+                    if ema_active:
                         self.h_mag[:, :, gpu] = self.magnet.rehydrate(prefix_at(self.prefix, gpu, steps), lengths)
+                    if new_snapshot:
+                        self.h_mag_window[-1][:, :, gpu] = new_snapshot.rehydrate(
+                            prefix_at(self.prefix, gpu, steps), lengths)
                     if self.critic:
                         self.h_critic[:, :, gpu] = self.critic.rehydrate(prefix_at(self.prefix_priv, gpu, steps), lengths)
+
+    def adapt_lr(self, anchor_kl):
+        cfg = self.cfg
+        if cfg.kl_target_high > 0:
+            if anchor_kl > cfg.kl_target_high:
+                self.lr_scale = max(cfg.lr_scale_min, self.lr_scale * cfg.kl_lr_down)
+            elif anchor_kl < cfg.kl_target_low and (cfg.magnet_mode == "uniform" or self.update > cfg.magnet_warmup):
+                self.lr_scale = min(cfg.lr_scale_max, self.lr_scale * cfg.kl_lr_up)
 
     def train_step(self):
         if self.device.type == "cuda":
@@ -501,7 +579,8 @@ class Trainer:
         rollout = self.collect()
         sampled = time.perf_counter()
         cfg = self.cfg
-        lr, alphas = cfg.schedule(self.update)
+        base_lr, alphas = cfg.schedule(self.update)
+        lr = base_lr * self.lr_scale
         for group in self.optimizer.param_groups:
             group["lr"] = lr
         if self.critic_optimizer:
@@ -529,7 +608,7 @@ class Trainer:
                 if self.critic:
                     h_critic = rollout.critic_hidden[initial, :, :, ss].permute(1, 2, 0, 3)
                     privileged_value, _ = self.critic(select_obs(rollout.privileged, (tt, ss)), reset_hidden(h_critic, fresh))
-            magnet = rollout.mag_logits.at((tt, ss)) if self.magnet else None
+            magnet = rollout.mag_logits.at((tt, ss)) if rollout.mag_logits is not None else None
             belief = rollout.belief[tt, ss] if aux_pred is not None else None
             cast = rollout.belief_cast[tt, ss] if aux_pred is not None else None
             loss, metrics = objective(prop, value, aux_pred, rollout.logits.at((tt, ss)), action, obs,
@@ -556,17 +635,19 @@ class Trainer:
             with torch.no_grad():
                 current = list(self.net.parameters())
                 torch._foreach_lerp_(list(self.ema.parameters()), current, 1-decay)
-                if self.magnet:
+                if self.magnet is not None and self.magnet_ready:
                     torch._foreach_lerp_(list(self.magnet.parameters()), current, 1-cfg.magnet_ema)
             metrics["grad_norm"] = norm
             weighted.append((active.sum(), torch.stack(tuple(metrics.values())).detach()))
-        self.refresh()
         self.update += 1
+        self.refresh(capture_magnet=True)
         if self.update % cfg.snapshot_every == 0 or (cfg.archive_size and self.update % cfg.archive_every == 0):
             self.snapshot()
         total = sum(w for w, _ in weighted)
         aggregated = sum(w * vals for w, vals in weighted) / total
         result = dict(zip(metrics, aggregated.cpu().tolist()))
+        self.adapt_lr(result["anchor_kl"])
+        result.update(self.action_diagnostics(rollout))
         end = time.perf_counter()
         roster = rollout.roster or {}
         cmd_counts = roster.get("cmd_counts") or [0] * NUM_CMDS
@@ -575,12 +656,14 @@ class Trainer:
         ents = [c["entropy_cmd"] for c in champ_stats if c.get("entropy_cmd") is not None]
         bces = [c["value_bce"] for c in champ_stats if c.get("value_bce") is not None]
         cross_wrs = [c["cross_wins"] / c["cross_games"] for c in champ_stats if c.get("cross_games", 0) > 0]
+        pfsp_rates = [self.win_rate(key) for key in self.eligible_opponents()]
         self.last_roster = rollout.roster
-        result.update(update=self.update, lr=lr, beta=cfg.beta, alpha_cmd=alphas[0], alpha_dir=alphas[1],
+        result.update(update=self.update, lr=lr, lr_scale=self.lr_scale, magnet_active=int(rollout.mag_logits is not None),
+                      beta=cfg.beta, alpha_cmd=alphas[0], alpha_dir=alphas[1],
                       alpha_dist=alphas[2], env_steps=int(cfg.envs*self.steps),
                       sample_s=cfg.envs*self.steps/(sampled-before),
                       train_s=int(total.item())/(end-sampled), sample_seconds=sampled-before,
-                      train_seconds=end-sampled, pfsp_min_wr=min(map(self.win_rate, self.eligible_opponents())),
+                      train_seconds=end-sampled, pfsp_min_wr=min(pfsp_rates), pfsp_mean_wr=sum(pfsp_rates)/len(pfsp_rates),
                       skill_rate=(sum(cmd_counts[2:]) / cmd_total) if cmd_total else 0.0,
                       roster_ent_min=min(ents) if ents else 0.0,
                       roster_ent_max=max(ents) if ents else 0.0,
@@ -604,7 +687,9 @@ class Trainer:
             pfsp_outcomes={key: list(scores) for key, scores in self.pfsp_outcomes.items()},
             assignment=torch.from_numpy(self.assignment.copy()), native=self.batch.state(),
             age=age, prefix_packed=_pack_prefix(self.prefix, self.age),
-            hidden=self.h.to("cpu", copy=True), seed=self.seed, grad_steps=self.grad_steps,
+            hidden=self.h.to("cpu", copy=True), seed=self.seed, grad_steps=self.grad_steps, lr_scale=self.lr_scale,
+            magnet_ready=self.magnet_ready, magnet_window=[cpu_weights(model) for model in self.magnet_window],
+            hidden_mag_window=[h.to("cpu", copy=True) for h in self.h_mag_window],
             numpy_rng=self.rng.bit_generator.state, torch_rng=torch.get_rng_state(), generator=self.generator.get_state(),
             cuda_rng=torch.cuda.get_rng_state(self.device) if self.device.type == "cuda" else None,
         )
@@ -620,7 +705,7 @@ class Trainer:
         if data.get("kind") != "mirror-training":
             raise ValueError("Unsupported training checkpoint")
         if data.get("version") != CHECKPOINT_VERSION:
-            raise ValueError("Training checkpoint uses an incompatible native arena or observation layout")
+            raise ValueError(f"Training checkpoint version is incompatible. Expected v{CHECKPOINT_VERSION}")
 
         def normalized(spec):
             specs = (spec,) if isinstance(spec, dict) else spec
@@ -639,12 +724,19 @@ class Trainer:
             raise ValueError("Invalid training prefix ages")
 
         self.update, self.grad_steps = data["update"], data["grad_steps"]
+        self.lr_scale, self.magnet_ready = data["lr_scale"], data["magnet_ready"]
         self.net.load_state_dict(data["net"])
         self.ema.load_state_dict(data["ema"])
         self.optimizer.load_state_dict(deepcopy(data["optim"]))
         if self.magnet:
             self.magnet.load_state_dict(data["magnet"])
             self.h_mag = data["hidden_mag"].to(self.device)
+        self.magnet_window, self.h_mag_window = [], []
+        for weights, hidden in zip(data["magnet_window"], data["hidden_mag_window"], strict=True):
+            model = deepcopy(self.ema)
+            model.load_state_dict(weights)
+            self.magnet_window.append(model)
+            self.h_mag_window.append(hidden.to(self.device))
         if self.critic:
             self.critic.load_state_dict(data["critic"])
             self.critic_optimizer.load_state_dict(deepcopy(data["critic_optim"]))

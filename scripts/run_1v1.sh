@@ -22,9 +22,12 @@ for argument in "$@"; do
 done
 
 # Replace the launcher so Ctrl+C reaches the process that owns the checkpoint.
-exec python -m ataraxos "${roster[@]}" --out runs/aatrox-1v1-v4 --updates 0 --auto-resume \
-    --envs 512 --algo ripo_factored --magnet-mode emagnet_fwd --privileged-critic --pfsp \
-    --set width=256 --set layers=2 --set entity_dim=128 --set critic_width=256 --set anneal=1500 --set lr_floor=0.1 \
-    --set historical=0.2 --set snapshot_every=50 --set pool_size=6 --set archive_size=0 \
-    --set timeout_value=0.0 --set kill_time_bonus=0.1 \
+exec python -m ataraxos "${roster[@]}" --out runs/aatrox-1v1-v5 --updates 0 --auto-resume \
+    --envs 512 --algo ripo_factored --magnet-mode window_rev --privileged-critic --pfsp \
+    --set width=256 --set layers=2 --set entity_dim=128 --set critic_width=256 \
+    --set alpha=0.03 --set alpha_dir=0.006 --set alpha_dist=0.008 --set alpha_tail=0.001 \
+    --set magnet_weight=0.03 --set magnet_warmup=50 --set magnet_window=3 --set magnet_interval=50 --set entropy_floor=0.003 \
+    --set anneal=4000 --set lr_floor=0.25 --set kl_target_low=0.002 --set kl_target_high=0.012 --set lr_scale_max=1.2 \
+    --set historical=0.25 --set snapshot_every=50 --set pool_size=6 --set archive_every=150 --set archive_size=8 \
+    --set timeout_value=0.0 --set kill_time_bonus=0.05 \
     --eval-pairs 24 --eval-every 50 --save-every 25 --plot-every 25 --replay-every 75 "$@"

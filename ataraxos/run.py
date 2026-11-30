@@ -15,7 +15,7 @@ import torch
 from .arena import SPEC, load_champion, load_spec, parse_champions, spec_champions
 from .artifacts import align, append, rows, save, write_json
 from .evaluation import evaluate, replay, tactics
-from .learning import Recipe
+from .learning import MAGNET_MODES, Recipe
 from .monitoring import render
 from .population import empirical
 from .trainer import CHECKPOINT_VERSION, Trainer
@@ -23,7 +23,7 @@ from .trainer import CHECKPOINT_VERSION, Trainer
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--out", type=Path, default=Path("runs/mirror-v4"))
+    p.add_argument("--out", type=Path, default=Path(f"runs/mirror-v{CHECKPOINT_VERSION}"))
     p.add_argument("--updates", type=int, default=1500)
     p.add_argument("--hours", type=float)
     p.add_argument("--device", default="cuda")
@@ -32,7 +32,7 @@ def parser():
     arena.add_argument("--champions", help="One champion, a comma-separated matchup or pool, or 'all' (default: aatrox)")
     p.add_argument("--envs", type=int)
     p.add_argument("--algo", choices=("ppo", "ripo", "ripo_factored"))
-    p.add_argument("--magnet-mode", choices=("uniform", "emagnet_fwd", "emagnet_rev"))
+    p.add_argument("--magnet-mode", choices=MAGNET_MODES)
     p.add_argument("--privileged-critic", action=argparse.BooleanOptionalAction)
     p.add_argument("--pfsp", action=argparse.BooleanOptionalAction)
     p.add_argument("--seed", type=int)
@@ -201,7 +201,7 @@ def run(args):
             if args.hours is not None and wall() >= args.hours * 3600:
                 break
             m, combat = trainer.train_step()
-            if not all(np.isfinite(v) for v in m.values()):
+            if not all(v is None or np.isfinite(v).all() for v in m.values()):
                 raise FloatingPointError("Non-finite training metric")
             m["elapsed"] = wall()
             m["tactics"] = tactics(combat)

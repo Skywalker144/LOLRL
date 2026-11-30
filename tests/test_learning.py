@@ -1,10 +1,14 @@
 import itertools
 import json
+import math
 import os
 import signal
 import subprocess
 import sys
 import time
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -13,14 +17,38 @@ import torch
 from ataraxos.arena import (ACTION_FIELDS, Batch, CHAMPIONS, Cmd, FIELDS, MAX_ENTITIES, METRICS, NUM_CMDS,
                             NUM_DIRS, NUM_DISTS, NUM_ENTITY_KINDS, OBS_SHAPES, ROOT, SEAT_METRICS,
                             load_champion, load_spec, select_obs)
-from ataraxos.artifacts import rows, save
+from ataraxos import monitoring
+from ataraxos.artifacts import append, rows, save, write_json
 from ataraxos.bots import BOTS, actions
 from ataraxos.evaluation import evaluate, load_model, paired_openings, replay, wilson
-from ataraxos.learning import Recipe, clipped_surrogate, lambda_returns, segments
-from ataraxos.policy import ActionLogits, Policy, PrivilegedCritic, divergence, logs, logp, logp_heads, reset_hidden
+from ataraxos.learning import Recipe, clipped_surrogate, lambda_returns, objective, segments
+from ataraxos.policy import (ActionHead, ActionLogits, Policy, PrivilegedCritic, chain_kl, divergence, logs, logp,
+                             logp_heads, mix_magnets, reset_hidden)
 from ataraxos.trainer import CHECKPOINT_VERSION, Trainer, terminal_rewards
 
 torch.set_num_threads(1)
+
+DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA device unavailable"))]
+
+
+@pytest.fixture(autouse=True)
+def _deterministic_cuda_in_tests(request):
+    if request.node.callspec.params.get("device") != "cuda" if hasattr(request.node, "callspec") else True:
+        yield
+        return
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    torch.use_deterministic_algorithms(True)
+    try:
+        yield
+    finally:
+        torch.use_deterministic_algorithms(False)
+TIMING_METRICS = {"sample_s", "train_s", "sample_seconds", "train_seconds",
+                  "cuda_peak_allocated_mib", "cuda_reserved_mib"}
+
+
+def assert_finite_metrics(metrics):
+    assert all(v is None or np.isfinite(v).all() for v in metrics.values())
 
 
 def synthetic_obs(*shape, random=True, privileged=False):
@@ -73,6 +101,22 @@ def test_exact_command_direction_kl_and_sampled_distance_conditionals():
     torch.testing.assert_close(full - anchor, cond[2])
     zero, same, _ = divergence(a, a, obs, active, a, "emagnet_fwd")
     assert zero == 0 and all(value == 0 for value in same)
+
+
+def test_direction_projection_initializes_skill_aim_and_separates_command_gradients():
+    width, aim_bias = 16, 1.1
+    head = ActionHead(width, aim_bias)
+    _, direction, _ = head.first_two(torch.zeros(width))
+    torch.testing.assert_close(direction[:Cmd.Q], torch.zeros(Cmd.Q, NUM_DIRS), atol=0, rtol=0)
+    skill_bias = (torch.arange(NUM_DIRS) * (math.tau / NUM_DIRS)).cos() * aim_bias
+    torch.testing.assert_close(direction[Cmd.Q:], skill_bias.expand(NUM_CMDS - Cmd.Q, -1))
+
+    _, direction, _ = head.first_two(torch.ones(width))
+    for cmd in (Cmd.MOVE, Cmd.Q):
+        loss = -direction[cmd].log_softmax(-1)[0]
+        grad, = torch.autograd.grad(loss, head.direction.weight, retain_graph=cmd == Cmd.MOVE)
+        grad_by_cmd = grad.reshape(NUM_CMDS, NUM_DIRS, width)
+        assert grad_by_cmd.ne(0).any(dim=(1, 2)).tolist() == [i == cmd for i in range(NUM_CMDS)]
 
 
 def test_autoregressive_distance_matches_sampled_pair_and_ignores_unused_parameters():
@@ -242,7 +286,7 @@ def test_privileged_critic_learns_from_immediate_input_and_rehydrates():
     torch.testing.assert_close(critic.rehydrate(immediate, lengths), expected, atol=8e-7, rtol=5e-6)
 
 
-@pytest.mark.parametrize("version", [1, 2, 3])
+@pytest.mark.parametrize("version", [1, 2, 3, 4])
 def test_old_policy_and_training_versions_are_rejected(version):
     cfg = Recipe(width=8, entity_dim=8, envs=1, privileged_critic=False, magnet_mode="uniform")
     trainer = Trainer(cfg, load_spec(limit=.4), "cpu", 5)
@@ -252,15 +296,15 @@ def test_old_policy_and_training_versions_are_rejected(version):
         trainer.restore(trainer.state() | {"version": version})
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="CUDA device unavailable"))])
+@pytest.mark.parametrize("device", DEVICES)
 def test_training_checkpoint_serializes_exactly_and_log_metrics_finite(tmp_path, device):
     cfg = Recipe(envs=4, width=16, layers=2, entity_dim=16, chunk=4, chunks=2, minibatch=4, threads=1,
-                 historical=.8, snapshot_every=1, pool_size=1, critic_width=16, archive_every=1, archive_size=2)
+                 historical=.8, snapshot_every=1, pool_size=1, critic_width=16, archive_every=1, archive_size=2,
+                 magnet_mode="emagnet_fwd", magnet_warmup=0)
     spec = load_spec(limit=.4)
     trainer = Trainer(cfg, spec, device, 5)
     metrics, tactics = trainer.train_step()
-    assert all(np.isfinite(x) for x in metrics.values())
+    assert_finite_metrics(metrics)
     assert len(tactics) > 0
     assert trainer.grad_steps == 4
     for i, age in enumerate(trainer.age):
@@ -282,7 +326,7 @@ def test_training_checkpoint_serializes_exactly_and_log_metrics_finite(tmp_path,
     x, a = trainer.train_step()
     y, b = restored.train_step()
     np.testing.assert_array_equal(a,b)
-    for key in x.keys() - {"sample_s", "train_s", "sample_seconds", "train_seconds", "cuda_peak_allocated_mib", "cuda_reserved_mib"}:
+    for key in x.keys() - TIMING_METRICS:
         assert x[key] == y[key]
     for name in ("net", "ema", "magnet", "critic"):
         for a, b in zip(getattr(trainer, name).parameters(), getattr(restored, name).parameters()):
@@ -290,6 +334,288 @@ def test_training_checkpoint_serializes_exactly_and_log_metrics_finite(tmp_path,
     assert trainer.pfsp_outcomes == restored.pfsp_outcomes
     assert trainer.eligible_opponents() == restored.eligible_opponents()
     np.testing.assert_array_equal(trainer.assignment, restored.assignment)
+
+
+def checkpoint_clone(trainer, path):
+    save(path, trainer.state())
+    clone = Trainer(trainer.cfg, trainer.spec, trainer.device, trainer.seed)
+    clone.restore(torch.load(path, weights_only=True, map_location="cpu"))
+    assert clone.lr_scale == trainer.lr_scale and clone.magnet_ready == trainer.magnet_ready
+    source, target = ([trainer.h_mag], [clone.h_mag]) if trainer.h_mag is not None else (
+        trainer.h_mag_window, clone.h_mag_window)
+    for a, b in zip(source, target, strict=True):
+        assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+    return clone
+
+
+def assert_same_update(trainer, clone):
+    metrics, tactics = trainer.train_step()
+    resumed, resumed_tactics = clone.train_step()
+    assert {k: v for k, v in metrics.items() if k not in TIMING_METRICS} == {
+        k: v for k, v in resumed.items() if k not in TIMING_METRICS}
+    np.testing.assert_array_equal(tactics, resumed_tactics)
+    assert clone.lr_scale == trainer.lr_scale and clone.magnet_ready == trainer.magnet_ready
+    torch.testing.assert_close(clone.net.state_dict(), trainer.net.state_dict(), atol=0, rtol=0)
+    return metrics
+
+
+def assert_rehydrated(trainer, magnet, hidden):
+    assert np.any(trainer.age > 0)
+    expected = magnet.initial(trainer.size, trainer.device)
+    with torch.no_grad(), trainer.amp():
+        for seats, lengths, steps in trainer.prefix_groups(np.flatnonzero(trainer.age > 0)):
+            prefix = {k: v[seats, :steps].transpose(0, 1) for k, v in trainer.prefix.items()}
+            expected[:, :, seats] = magnet.rehydrate(prefix, lengths)
+    torch.testing.assert_close(hidden, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("mode", ["emagnet_fwd", "emagnet_rev"])
+def test_emagnet_warmup_initializes_from_ema_and_resumes_at_boundary(tmp_path, device, mode):
+    cfg = Recipe(envs=2, threads=1, width=8, entity_dim=8, chunk=2, chunks=1, minibatch=2,
+                 historical=1., privileged_critic=False, magnet_mode=mode, magnet_warmup=2)
+    trainer = Trainer(cfg, load_spec(limit=.7), device, 17)
+    initial = {k: v.clone() for k, v in trainer.magnet.state_dict().items()}
+    with mock.patch.object(trainer.magnet, "forward", side_effect=AssertionError("magnet ran during warmup")):
+        first, _ = trainer.train_step()
+        assert not trainer.magnet_ready and not trainer.h_mag.any()
+        torch.testing.assert_close(trainer.magnet.state_dict(), initial, atol=0, rtol=0)
+        before = checkpoint_clone(trainer, tmp_path/"before.pt")
+        last_warmup = assert_same_update(trainer, before)
+    for metrics in (first, last_warmup):
+        assert metrics["magnet_active"] == metrics["magnet_ema_kl"] == 0
+        assert metrics["alpha_cmd"] > 0 and metrics["alpha_dir"] > 0 and metrics["alpha_dist"] > 0
+        assert metrics["lr_scale"] <= 1.0
+    assert trainer.update == cfg.magnet_warmup and trainer.magnet_ready
+    torch.testing.assert_close(trainer.magnet.state_dict(), trainer.ema.state_dict(), atol=0, rtol=0)
+    torch.testing.assert_close(trainer.h_mag, before.h_mag, atol=0, rtol=0)
+    assert_rehydrated(trainer, trainer.magnet, trainer.h_mag)
+    after = checkpoint_clone(trainer, tmp_path/"after.pt")
+    torch.testing.assert_close(trainer.h_mag, after.h_mag, atol=0, rtol=0)
+    active = assert_same_update(trainer, after)
+    assert active["magnet_active"] == 1 and active["alpha_cmd"] == cfg.magnet_weight
+    assert active["magnet_ema_kl"] >= 0
+    torch.testing.assert_close(trainer.magnet.state_dict(), after.magnet.state_dict(), atol=0, rtol=0)
+    torch.testing.assert_close(trainer.h_mag, after.h_mag, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("mode", ["window_fwd", "window_rev"])
+def test_magnet_window_capture_eviction_and_checkpoint(tmp_path, device, mode):
+    cfg = Recipe(envs=2, threads=1, width=8, entity_dim=8, chunk=3, chunks=1, minibatch=2, historical=.5,
+                 privileged_critic=False, magnet_mode=mode, magnet_warmup=1, magnet_interval=2, magnet_window=2)
+    spec = load_spec(limit=.53)
+    trainer = Trainer(cfg, spec, device, 18)
+    assert not trainer.magnet_window and not trainer.magnet_ready
+    assert len(Trainer(replace(cfg, magnet_warmup=0), spec, device, 18).magnet_window) == 1
+    before = checkpoint_clone(trainer, tmp_path/"before.pt")
+    assert assert_same_update(trainer, before)["magnet_active"] == 0
+    assert trainer.magnet_ready
+    first, = trainer.magnet_window
+    first_weights = {k: v.clone() for k, v in first.state_dict().items()}
+    torch.testing.assert_close(first_weights, trainer.ema.state_dict(), atol=0, rtol=0)
+    assert_rehydrated(trainer, first, trainer.h_mag_window[0])
+    trainer.train_step()
+    assert trainer.magnet_window == [first]
+    trainer.train_step()
+    second = trainer.magnet_window[1]
+    assert_rehydrated(trainer, second, trainer.h_mag_window[1])
+    torch.testing.assert_close(first_weights, first.state_dict(), atol=0, rtol=0)
+
+    clone = checkpoint_clone(trainer, tmp_path/"full.pt")
+    for weights, restored in zip(trainer.magnet_window, clone.magnet_window, strict=True):
+        torch.testing.assert_close(weights.state_dict(), restored.state_dict(), atol=0, rtol=0)
+        assert not restored.training and all(not p.requires_grad for p in restored.parameters())
+    torch.testing.assert_close(trainer.h_mag_window, clone.h_mag_window, atol=0, rtol=0)
+    for _ in range(4):
+        metrics = assert_same_update(trainer, clone)
+        assert metrics["magnet_active"] == 1 and metrics["magnet_ema_kl"] >= 0
+        torch.testing.assert_close(trainer.h_mag_window, clone.h_mag_window, atol=0, rtol=0)
+        for a, b in zip(trainer.magnet_window, clone.magnet_window, strict=True):
+            torch.testing.assert_close(a.state_dict(), b.state_dict(), atol=0, rtol=0)
+        if trainer.update == 5:
+            assert len(trainer.magnet_window) == 2 and trainer.magnet_window[0] is second
+            assert_rehydrated(trainer, trainer.magnet_window[-1], trainer.h_mag_window[-1])
+
+
+@pytest.mark.parametrize("mode", ["window_fwd", "window_rev"])
+def test_magnet_window_mixtures_are_normalized_and_have_expected_gradients(mode):
+    torch.manual_seed(41)
+    obs = synthetic_obs(3)
+    legal = obs["legal_cmd"]
+    legal[:, Cmd.W] = False
+    action = torch.tensor([[Cmd.E, 2, 1], [Cmd.FLASH, 4, 2], [Cmd.ATTACK, 0, 0]])
+    references = [logs(make_logits(3), legal) for _ in range(3)]
+    proposal = ActionLogits(*(x.requires_grad_() for x in make_logits(3)))
+    current = logs(proposal, legal)
+    reverse = mode == "window_rev"
+    mixture = mix_magnets(references, legal, reverse=reverse)
+    assert not mixture.cmd.exp()[~legal].any()
+    for head in mixture:
+        torch.testing.assert_close(head.exp().sum(-1), torch.ones_like(head[..., 0]))
+    _, kl, _ = divergence(current, current, obs, action, mixture, mode)
+    assert all((head >= 0).all() for head in kl)
+    if reverse:
+        expected = logs(ActionLogits(*(torch.stack(heads).mean(0) for heads in zip(*references))), legal)
+        torch.testing.assert_close(mixture, expected)
+        source, target = current, expected
+        conditional = (source.direction.exp() * (source.direction - target.direction)).sum(-1)
+        expected_kl = ((source.cmd.exp() * (source.cmd - target.cmd)).sum(-1)
+                       + (source.cmd.exp() * obs["uses_dir"] * conditional).sum(-1)
+                       + (source.distance.exp() * (source.distance - target.distance)).sum(-1) * (action[:, 0] != Cmd.ATTACK))
+    else:
+        sampled_distance = action[:, 0] != Cmd.ATTACK
+        cmd = torch.stack([ref.cmd.exp() for ref in references]).mean(0)
+        joint = torch.stack([ref.cmd.exp()[..., None] * ref.direction.exp() for ref in references]).mean(0)
+        torch.testing.assert_close(mixture.cmd.exp(), cmd)
+        torch.testing.assert_close(mixture.cmd.exp()[..., None] * mixture.direction.exp(), joint)
+        torch.testing.assert_close(mixture.distance.exp(), torch.stack([r.distance.exp() for r in references]).mean(0))
+        expected_kl = torch.stack([sum(chain_kl(r, current, obs["uses_dir"], sampled_distance))
+                                  for r in references]).mean(0)
+    torch.testing.assert_close(torch.autograd.grad(sum(kl).sum(), proposal, retain_graph=True),
+                               torch.autograd.grad(expected_kl.sum(), proposal))
+
+    current = logs(proposal, legal)
+    frozen = ActionLogits(*(head.detach() for head in current))
+    same = mix_magnets([frozen] * 3, legal, reverse=reverse)
+    _, at_zero, _ = divergence(current, current, obs, action, same, mode)
+    torch.testing.assert_close(sum(at_zero), torch.zeros(3), atol=2e-7, rtol=0)
+    for grad in torch.autograd.grad(sum(at_zero).sum(), proposal):
+        torch.testing.assert_close(grad, torch.zeros_like(grad), atol=2e-7, rtol=0)
+
+
+def test_forward_magnet_window_handles_zero_mass_command():
+    legal = torch.ones(NUM_CMDS, dtype=torch.bool)
+    legal[Cmd.W] = False
+    logits = [make_logits(), make_logits()]
+    for ref in logits:
+        ref.cmd[Cmd.E] = -torch.inf
+    mix = mix_magnets([logs(ref, legal) for ref in logits], legal, reverse=False)
+    assert torch.count_nonzero(mix.cmd.exp()[[Cmd.E, Cmd.W]]) == 0
+    assert mix.direction.isfinite().all()
+    torch.testing.assert_close(mix.direction.exp().sum(-1), torch.ones(NUM_CMDS))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_kl_adaptive_lr_bounds_disable_and_checkpoint(tmp_path, device):
+    cfg = Recipe(envs=2, threads=1, width=8, entity_dim=8, critic_width=8, chunk=2, chunks=1, minibatch=2,
+                 magnet_mode="uniform", kl_target_low=.003, kl_target_high=.012, kl_lr_up=1.25, kl_lr_down=.5,
+                 lr_scale_min=.4, lr_scale_max=1.2, critic_lr_scale=2.)
+    trainer = Trainer(cfg, load_spec(limit=.5), device, 5)
+    trainer.adapt_lr(cfg.kl_target_high * 2)
+    assert trainer.lr_scale == .5
+    trainer.adapt_lr(cfg.kl_target_high * 2)
+    assert trainer.lr_scale == cfg.lr_scale_min
+    for kl in (cfg.kl_target_low, cfg.kl_target_high, .005):
+        trainer.adapt_lr(kl)
+        assert trainer.lr_scale == cfg.lr_scale_min
+    trainer.adapt_lr(0.)
+    assert trainer.lr_scale == .5
+    for _ in range(8):
+        trainer.adapt_lr(0.)
+    assert trainer.lr_scale == cfg.lr_scale_max
+
+    clone = checkpoint_clone(trainer, tmp_path/"adaptive.pt")
+    expected_lr = cfg.schedule(trainer.update)[0] * cfg.lr_scale_max
+    metrics = assert_same_update(trainer, clone)
+    assert trainer.optimizer.param_groups[0]["lr"] == metrics["lr"] == expected_lr
+    assert trainer.critic_optimizer.param_groups[0]["lr"] == expected_lr * cfg.critic_lr_scale
+    assert metrics["lr_scale"] == trainer.lr_scale
+    rates = [trainer.win_rate(key) for key in trainer.eligible_opponents()]
+    assert metrics["pfsp_mean_wr"] == pytest.approx(np.mean(rates)) and metrics["pfsp_min_wr"] == min(rates)
+
+    disabled = Trainer(replace(cfg, kl_target_high=0.), trainer.spec, device, 5)
+    for kl in (0., .2):
+        disabled.adapt_lr(kl)
+        assert disabled.lr_scale == 1.
+    metrics, _ = disabled.train_step()
+    assert metrics["lr"] == disabled.cfg.schedule(0)[0] and metrics["lr_scale"] == 1.
+
+
+@pytest.mark.parametrize("field,value", [
+    ("magnet_warmup", -1), ("magnet_warmup", 2.5), ("magnet_window", 0), ("magnet_interval", True),
+    ("kl_target_high", .001), ("kl_target_low", -1.), ("kl_lr_up", .99), ("kl_lr_down", 0.),
+    ("lr_scale_min", 1.1), ("lr_scale_max", math.inf),
+])
+def test_recipe_rejects_invalid_magnet_and_lr_parameters(field, value):
+    with pytest.raises(ValueError):
+        Recipe(**{field: value}).validate()
+
+
+@pytest.mark.parametrize("field", ["alpha", "alpha_dir", "alpha_dist", "alpha_tail"])
+def test_recipe_rejects_invalid_alpha_coefficients(field):
+    for value in (-.01, math.nan, math.inf, -math.inf):
+        with pytest.raises(ValueError, match="Alpha coefficients"):
+            Recipe(**{field: value}).validate()
+
+
+@pytest.mark.parametrize("alpha, expected", [(.04, (.08, .02, .04)), (0., (.08, 0., 0.))])
+def test_magnet_schedule_scales_heads_by_configured_command_alpha(alpha, expected):
+    cfg = Recipe(alpha=alpha, alpha_dir=.01, alpha_dist=.02, magnet_weight=.08, magnet_warmup=2)
+    assert cfg.schedule(0)[1] == pytest.approx((alpha, .01, .02))
+    assert cfg.schedule(1) == replace(cfg, magnet_mode="uniform").schedule(1)
+    assert cfg.schedule(2)[1] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("alpha, floor_weights", [(.04, (1., .25, .5)), (0., (1., 1., 1.))])
+def test_objective_weights_active_magnet_entropy_floor_by_head(alpha, floor_weights):
+    torch.manual_seed(123)
+    cfg = Recipe(alpha=alpha, alpha_dir=.01, alpha_dist=.02, entropy_floor=.12, beta=0., value_weight=0.)
+    obs = synthetic_obs(3)
+    action = torch.tensor([[Cmd.E, 0, 0], [Cmd.MOVE, 0, 0], [Cmd.FLASH, 0, 0]])
+    active = torch.tensor([True, True, False])
+    selected = torch.tensor([True, False, False])
+    logits = make_logits(3)
+    zero = torch.zeros(3)
+    legal = obs["legal_cmd"]
+    magnet = logs(ActionLogits(*(torch.zeros_like(head) for head in logits)), legal)
+    args = (logits, zero, None, logits, action, obs, zero, zero, None, None, None, None,
+            active, selected, cfg, (0., 0., 0.))
+    loss, metrics = objective(*args, magnet=magnet)
+    warmup_loss, _ = objective(*args)
+    assert warmup_loss == 0
+
+    def kl_to_uniform(log_probs):
+        return (log_probs.exp() * (log_probs + math.log(log_probs.shape[-1]))).sum(-1)
+
+    cmd, direction, distance = logs(logits, legal)
+    expected = (kl_to_uniform(cmd)[:2].mean(),
+                (cmd.exp() * obs["uses_dir"] * kl_to_uniform(direction)).sum(-1)[:2].mean(),
+                kl_to_uniform(distance)[0] / 2)
+    torch.testing.assert_close(loss, cfg.entropy_floor * sum(w * kl for w, kl in zip(floor_weights, expected)))
+    torch.testing.assert_close(metrics["magnet_dist"], expected[2])
+    torch.testing.assert_close(metrics["entropy_dist"], math.log(NUM_DISTS) / 2 - expected[2])
+
+
+def test_action_diagnostics_count_only_learner_active_heads_and_spell_distances():
+    obs = synthetic_obs(8)
+    action = torch.tensor([[Cmd.NOOP, 0, 0], [Cmd.MOVE, 2, 0], [Cmd.E, 0, 0], [Cmd.E, 1, 4],
+                           [Cmd.E, 3, 1], [Cmd.FLASH, 2, 2], [Cmd.FLASH, 5, 1], [Cmd.E, 0, 0]])
+    obs["uses_dir"][7, Cmd.E] = obs["uses_dist"][7, Cmd.E] = False
+    logits = ActionLogits(*(torch.zeros_like(head) for head in make_logits(8)))
+    logits.direction[1, Cmd.MOVE, 0] = math.log(NUM_DIRS - 1)
+    logits.direction[2, Cmd.E, 0] = 100.
+    logits.distance[2, 0] = 100.
+    rollout = SimpleNamespace(obs=obs, actions=action, logits=logits,
+                              learner=torch.tensor([True, True, True, True, False, True, False, True]))
+    metrics = Trainer.action_diagnostics(rollout)
+    move_entropy = math.log(2) + .5 * math.log(NUM_DIRS - 1)
+    skill_entropy = 2 * math.log(NUM_DIRS) / 3
+    assert metrics["cond_entropy_dir"] == pytest.approx((move_entropy + 3 * skill_entropy) / 4)
+    assert metrics["cond_entropy_move_dir"] == pytest.approx(move_entropy)
+    assert metrics["cond_entropy_skill_dir"] == pytest.approx(skill_entropy)
+    assert metrics["cond_entropy_dist"] == pytest.approx(2 * math.log(NUM_DISTS) / 3)
+    assert metrics["e_dist_mean"] == metrics["flash_dist_mean"] == .5
+    assert metrics["e_dist_hist"] == [1, 0, 0, 0, 1]
+    rollout.learner[1] = False
+    assert Trainer.action_diagnostics(rollout)["cond_entropy_move_dir"] is None
+    rollout.learner[2:] = False
+    rollout.learner[1] = True
+    assert Trainer.action_diagnostics(rollout)["cond_entropy_skill_dir"] is None
+    rollout.learner[1] = False
+    assert Trainer.action_diagnostics(rollout) == dict(cond_entropy_dir=None, cond_entropy_move_dir=None,
+        cond_entropy_skill_dir=None, cond_entropy_dist=None, e_dist_mean=None, flash_dist_mean=None,
+        e_dist_hist=[0] * NUM_DISTS)
 
 
 def test_training_checkpoint_rejects_invalid_or_mismatched_recipe():
@@ -375,7 +701,8 @@ def test_cross_champion_training_step():
     trainer = Trainer(cfg, specs, "cpu", 123)
     metrics, combat = trainer.train_step()
     assert metrics["priv_value_bce"] > 0 and metrics["magnet_ema_kl"] >= -1e-6
-    assert all(np.isfinite(values) for values in metrics.values()) and len(combat) > 0
+    assert_finite_metrics(metrics)
+    assert len(combat) > 0
     payload = trainer.policy_payload()
     assert payload["champions"] == ["ahri", "jayce"] and payload["version"] == CHECKPOINT_VERSION
     assert "critic" not in payload and "magnet" not in payload
@@ -495,7 +822,8 @@ def test_full_roster_training_and_public_bots():
         trainer.batch.advance(np.stack(result, axis=1))
 
     metrics, combat = trainer.train_step()
-    assert all(np.isfinite(v) for v in metrics.values()) and len(combat)
+    assert_finite_metrics(metrics)
+    assert len(combat)
     assert trainer.policy_payload()["champions"] == list(CHAMPIONS)
 
 
@@ -582,11 +910,120 @@ def test_empirical_population_nash_for_nontransitive_pool():
     assert result["last_ema_best_response_advantage"] == .5
 
 
+@pytest.mark.parametrize("champions", [["aatrox"], ["aatrox", "ahri"]], ids=["single", "multi"])
+def test_monitoring_renders_old_and_new_metrics(tmp_path, monkeypatch, champions):
+    from PIL import Image
+
+    multi = len(champions) > 1
+    config = dict(algo="ripo_factored", kl_target_low=.003, kl_target_high=.012 if not multi else 0., grad_clip=1.)
+    if multi:
+        config.update(magnet_mode="emagnet_fwd", magnet_ema=.9994, magnet_warmup=5)
+        magnet_status = "emagnet_fwd (ema=0.9994, warmup=5)"
+    else:
+        config.update(magnet_mode="window_rev", magnet_window=3, magnet_interval=50, magnet_warmup=50)
+        magnet_status = "window_rev (w=3, every=50, warmup=50)"
+    write_json(tmp_path/"run.json", {"config": config, "champions": champions})
+    cmd_counts = [30, 60, 15, 10, 5, 4, 3, 2]
+    roster = {"cmd_counts": cmd_counts, "matchups": [[0, CHAMPIONS.index(champions[-1]), 5, 3.]],
+              "champions": {name: dict(cmd_counts=cmd_counts, steps=sum(cmd_counts), games=5, wins=3,
+                                       cross_games=5, cross_wins=3., distance=1600., entropy_cmd=.8,
+                                       value_bce=.58, kills=2, kill_games=5) for name in champions}}
+    for i in range(25):
+        tactics = dict(games=3, kill_rate=.75, timeout_rate=.25, duration=26., distance=310., tail_distance=280.,
+                       qe=2., qflash=.8, aa_hit=6., passive_hit=3., q_cast=12., w_cast=4., r_cast=1., r_time=18., r_hp=.4,
+                       e_early_share=.28, e_late_share=.32, e_defense_share=.3, e_other_share=.1, w_hit=.55, w_pull=.45,
+                       flash_offense_share=.4, flash_defense_share=.6)
+        tactics.update({f"q{q}_{key}": .8 - .1*q - offset for q in (1, 2, 3)
+                        for key, offset in (("hit", 0.), ("sweet", .3))})
+        train = dict(update=i + 1, elapsed=(i + 1)*180., loss=.39 + .03*math.sin(i), policy_loss=-.057,
+                     tactics=tactics if i else {"games": 0}, roster=roster, value_bce=.58, priv_value_bce=.54,
+                     aux_belief=1.2, aux_hp=.024, anchor_kl=.008, magnet_ema_kl=.032,
+                     magnet_cmd=.017, magnet_dir=.013, magnet_dist=.002, entropy_cmd=.8, entropy_dir=.2,
+                     entropy_dist=.005, clip_move=.04, clip_skill=.02, lr=.00032 - i*1e-6, grad_norm=1.4,
+                     pfsp_min_wr=.35, sample_s=3050, train_s=25430)
+        if i >= 5:
+            train.update(cond_entropy_dir=2.9, cond_entropy_dist=1.3, e_dist_mean=.2 + i*.024,
+                         flash_dist_mean=.7 if i % 3 else None, e_dist_hist=[1, 2, 4, 5, 3],
+                         lr_scale=1.15, magnet_active=1, pfsp_mean_wr=.52, cuda_peak_allocated_mib=8192.)
+        if not multi and i >= 12:
+            train.update(cond_entropy_move_dir=2.1 if i > 12 else None, cond_entropy_skill_dir=2.6)
+        append(tmp_path/"logs"/"metrics.jsonl", train)
+        evaluate_row = dict(update=i, elo=1000 + i, bots={"Random": dict(games=10, wins=7),
+                                                         "Empty": dict(games=0, wins=0)})
+        if i:
+            evaluate_row.update(historical={str(i - 1): [1., .5, 0., 1.]},
+                                population=dict(restricted_gap=.01, last_ema_best_response_advantage=.03))
+        if i >= 5:
+            evaluate_row["by_champion"] = {name: dict(bot_games=10, bot_score=.7, hist_score=.625)
+                                           for name in champions}
+        append(tmp_path/"logs"/"evaluation.jsonl", evaluate_row)
+
+    plots = {}
+    save_figure = monitoring.save
+
+    def inspect(fig, folder, name):
+        plots[name] = {ax.get_title(loc="left"): ax for ax in fig.axes if ax.get_title(loc="left")}
+        assert any("第 25 轮" in text.get_text() and magnet_status in text.get_text()
+                   for subfigure in fig.subfigs for text in subfigure.texts)
+        for ax in fig.axes:
+            for line in ax.lines:
+                assert np.isfinite(line.get_xdata()).all() and np.isfinite(line.get_ydata()).all()
+        save_figure(fig, folder, name)
+
+    monkeypatch.setattr(monitoring, "save", inspect)
+    monitoring.render(tmp_path)
+    expected = {"dashboard.png", "tactics.png", "evaluation.png"}
+    if multi:
+        expected.add("roster.png")
+    assert plots.keys() == expected
+    dashboard = plots["dashboard.png"]
+    anchor = dashboard["锚定 KL" if multi else "锚定 KL 与目标区间"]
+    assert len(dashboard) == 12 and bool(anchor.patches) != multi
+    loss_lines = dashboard["总损失与策略损失"].lines
+    assert loss_lines[0].get_alpha() == .22 and loss_lines[0].get_linewidth() == .9
+    assert loss_lines[1].get_linewidth() == 1.9 and "总损失" in loss_lines[1].get_label()
+    entropy_lines = dashboard["条件策略熵（虚线为均匀上限）"].lines
+    ceilings = [line.get_ydata()[0] for line in entropy_lines if line.get_linestyle() == "--"]
+    assert ceilings == [math.log(size) for size in (NUM_CMDS, NUM_DIRS, NUM_DISTS)]
+    entropy_series = {line.get_label().split("  ")[0]: line for line in entropy_lines if not line.get_label().startswith("_")}
+    assert f"指令 ln {NUM_CMDS}" in entropy_series and f"距离 ln {NUM_DISTS}" in entropy_series
+    legacy = entropy_series[f"方向 ln {NUM_DIRS}"]
+    np.testing.assert_array_equal(legacy.get_xdata(), np.arange(6, 26 if multi else 13))
+    if not multi:
+        move, skill = (entropy_series[f"{label} ln {NUM_DIRS}"] for label in ("移动方向", "技能方向"))
+        np.testing.assert_array_equal(move.get_xdata(), np.arange(14, 26))
+        np.testing.assert_array_equal(skill.get_xdata(), np.arange(13, 26))
+        np.testing.assert_allclose(move.get_ydata(), 2.1)
+        np.testing.assert_allclose(skill.get_ydata(), 2.6)
+    assert len(plots["evaluation.png"]) == 4
+    if multi:
+        assert len(plots["evaluation.png"]["各英雄对脚本评测得分率（最新节点）"].patches) == len(champions)
+    else:
+        assert len(plots["tactics.png"]) == 12
+        assert "Q 命中率" in plots["tactics.png"] and "Q 甜点率" in plots["tactics.png"]
+        assert len(plots["tactics.png"]["E / 闪现距离（五档归一化）"].lines) >= 2
+        historic = plots["evaluation.png"]["EMA 对近期历史快照的平均得分率"]
+        assert any("62.5%" in line.get_label() for line in historic.lines)
+        assert any("胜率 50.0%" in text.get_text() for text in historic.texts)
+    for name in expected:
+        with Image.open(tmp_path/"plots"/name) as image:
+            assert image.format == "PNG" and image.width > 1000 and image.height > 700
+            assert all(lo < hi for lo, hi in image.convert("RGB").getextrema())
+
+
+def test_monitoring_renders_multi_champion_placeholders_before_first_metrics(tmp_path):
+    write_json(tmp_path/"run.json", {"champions": ["aatrox", "ahri"]})
+    monitoring.render(tmp_path)
+    assert {file.name for file in (tmp_path/"plots").glob("*.png")} == {
+        "dashboard.png", "tactics.png", "evaluation.png", "roster.png"}
+
+
 def test_default_1500_round_schedule_reaches_the_tail_on_the_last_update():
     from ataraxos.run import parser
 
     args = parser().parse_args([])
     cfg = Recipe(magnet_mode="uniform")
+    assert args.out.name == "mirror-v5"
     assert args.updates == cfg.anneal == 1500
     assert args.eval_every == cfg.snapshot_every == 50
     start_lr, start_magnets = cfg.schedule(0)
@@ -595,6 +1032,10 @@ def test_default_1500_round_schedule_reaches_the_tail_on_the_last_update():
     assert start_magnets == pytest.approx([cfg.alpha,cfg.alpha_dir,cfg.alpha_dist])
     assert end_lr == pytest.approx(cfg.lr_floor*cfg.lr)
     assert end_magnets == (cfg.alpha_tail,)*3
+    small = replace(cfg, alpha=0., alpha_dir=.0005)
+    assert small.schedule(args.updates - 1)[1] == (0., .0005, cfg.alpha_tail)
     adaptive = Recipe()
-    assert adaptive.schedule(0)[1] == adaptive.schedule(args.updates-1)[1]
-    assert adaptive.schedule(0)[1][0] == adaptive.magnet_weight
+    assert adaptive.magnet_mode == "window_rev"
+    assert adaptive.schedule(adaptive.magnet_warmup - 1)[1] == cfg.schedule(adaptive.magnet_warmup - 1)[1]
+    assert adaptive.schedule(adaptive.magnet_warmup)[1] == adaptive.schedule(args.updates-1)[1]
+    assert adaptive.schedule(adaptive.magnet_warmup)[1][0] == adaptive.magnet_weight

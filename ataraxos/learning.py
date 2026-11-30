@@ -9,6 +9,8 @@ from torch.nn import functional as F
 from .arena import Cmd, NUM_CMDS
 from .policy import chosen, divergence, logs, logp, logp_heads, uniform_divergence
 
+MAGNET_MODES = ("uniform", "emagnet_fwd", "emagnet_rev", "window_fwd", "window_rev")
+
 
 @dataclass
 class Recipe:
@@ -23,15 +25,24 @@ class Recipe:
     lr: float = 0.00035
     lr_floor: float = 0.1
     anneal: int = 1500
+    kl_target_low: float = 0.002
+    kl_target_high: float = 0.012
+    kl_lr_up: float = 1.03
+    kl_lr_down: float = 0.95
+    lr_scale_min: float = 0.15
+    lr_scale_max: float = 1.2
     beta: float = 0.06
-    alpha: float = 0.06
-    alpha_dir: float = 0.028
-    alpha_dist: float = 0.014
-    alpha_tail: float = 0.002
-    magnet_mode: str = "emagnet_fwd"
-    magnet_ema: float = 0.9997
-    magnet_weight: float = 0.08
-    entropy_floor: float = 0.002
+    alpha: float = 0.03
+    alpha_dir: float = 0.006
+    alpha_dist: float = 0.008
+    alpha_tail: float = 0.001
+    magnet_mode: str = "window_rev"
+    magnet_ema: float = 0.9994
+    magnet_weight: float = 0.03
+    magnet_warmup: int = 50
+    magnet_window: int = 3
+    magnet_interval: int = 50
+    entropy_floor: float = 0.003
     adv_lambda: float = 0.96
     value_lambda: float = 0.99
     delta: float = 0.01
@@ -68,13 +79,23 @@ class Recipe:
         if not (0 <= self.adv_lambda <= 1 and 0 <= self.value_lambda <= 1
                 and 0 <= self.filter_quantile < 1 and 0 <= self.ema < 1
                 and 0 <= self.historical <= 1 and self.algo in ("ripo", "ppo", "ripo_factored")
-                and self.magnet_mode in ("uniform", "emagnet_fwd", "emagnet_rev")
+                and self.magnet_mode in MAGNET_MODES
                 and 0 <= self.magnet_ema < 1 and 0 <= self.magnet_weight < math.inf
                 and 0 <= self.entropy_floor < math.inf and 0 < self.critic_lr_scale < math.inf
                 and 0 <= self.pfsp_power < math.inf
                 and self.lr > 0 and 0 < self.lr_floor <= 1 and self.grad_clip > 0
                 and self.delta > 0 and self.epsilon_max > 0 and 0 < self.ppo_clip < 1):
             raise ValueError("Invalid training coefficients")
+        if not all(0 <= alpha < math.inf for alpha in (self.alpha, self.alpha_dir, self.alpha_dist, self.alpha_tail)):
+            raise ValueError("Alpha coefficients must be finite and nonnegative")
+        if any(type(value) is not int or value < minimum for value, minimum in
+               ((self.magnet_warmup, 0), (self.magnet_window, 1), (self.magnet_interval, 1))):
+            raise ValueError("Invalid magnet warmup, window or interval")
+        if not (0 <= self.kl_target_low < math.inf and 0 <= self.kl_target_high < math.inf
+                and (self.kl_target_high == 0 or self.kl_target_low <= self.kl_target_high)
+                and 1 <= self.kl_lr_up < math.inf and 0 < self.kl_lr_down <= 1
+                and 0 < self.lr_scale_min <= 1 <= self.lr_scale_max < math.inf):
+            raise ValueError("Invalid adaptive learning rate coefficients")
         if not (self.timeout_value == -1.0 or 0.0 <= self.timeout_value <= 1.0):
             raise ValueError("timeout_value must be -1.0 or in [0.0, 1.0]")
         if not 0.0 <= self.kill_time_bonus < 1.0:
@@ -84,12 +105,14 @@ class Recipe:
     def schedule(self, i):
         progress = min(i / (self.anneal - 1), 1.) if self.anneal > 1 else 1.
         weight = .5 * (1 + math.cos(math.pi * progress))
-        if self.magnet_mode == "uniform":
-            alphas = tuple(self.alpha_tail + (x - self.alpha_tail) * weight
-                           for x in (self.alpha, self.alpha_dir, self.alpha_dist))
+        if self.magnet_mode == "uniform" or i < self.magnet_warmup:
+            starts = (self.alpha, self.alpha_dir, self.alpha_dist)
+            tails = tuple(min(self.alpha_tail, x) for x in starts)
+            alphas = tuple(tail + (x - tail) * weight for x, tail in zip(starts, tails))
         else:
-            alphas = (self.magnet_weight, self.magnet_weight * self.alpha_dir / Recipe.alpha,
-                      self.magnet_weight * self.alpha_dist / Recipe.alpha)
+            dir_ratio = self.alpha_dir / self.alpha if self.alpha > 0 else 0.
+            dist_ratio = self.alpha_dist / self.alpha if self.alpha > 0 else 0.
+            alphas = (self.magnet_weight, self.magnet_weight * dir_ratio, self.magnet_weight * dist_ratio)
         return self.lr * (self.lr_floor + (1 - self.lr_floor) * weight), alphas
 
 
@@ -159,7 +182,7 @@ def clipped_surrogate(dist, old, action, advantage, obs, cfg):
 
 
 def objective(new_logits, value, aux, old_logits, action, obs, advantage, target,
-              aux_target, aux_valid, belief, belief_cast, active, selected, cfg, alphas, mag_logits=None):
+              aux_target, aux_valid, belief, belief_cast, active, selected, cfg, alphas, magnet=None):
     legal = obs["legal_cmd"]
     dist, old = logs(new_logits, legal), logs(old_logits, legal)
     surplus, clipped_mask = clipped_surrogate(dist, old, action, advantage, obs, cfg)
@@ -175,19 +198,21 @@ def objective(new_logits, value, aux, old_logits, action, obs, advantage, target
         cast = F.cross_entropy(aux.cast.reshape(-1, NUM_CMDS), belief_cast.long().reshape(-1),
                                reduction="none").reshape_as(value)
         aux_belief = masked_mean(position + velocity + cast, active)
-    magnet = None if mag_logits is None else logs(mag_logits, legal)
-    kl, magnets, entropies = divergence(dist, old, obs, action, magnet, cfg.magnet_mode)
+    use_magnet = cfg.magnet_mode != "uniform" and magnet is not None
+    effective_mode = cfg.magnet_mode if use_magnet else "uniform"
+    kl, magnets, entropies = divergence(dist, old, obs, action, magnet, effective_mode)
     kl = masked_mean(kl, active)
     magnets = tuple(masked_mean(m, active) for m in magnets)
     entropy = tuple(masked_mean(e, active) for e in entropies)
     loss = policy_loss + cfg.value_weight * bce + cfg.auxiliary_weight * (aux_hp + aux_belief) + cfg.beta * kl \
         + sum(a * k for a, k in zip(alphas, magnets))
     ema_kl = value.new_zeros(())
-    if cfg.magnet_mode != "uniform":
+    if use_magnet:
         ema_kl = sum(magnets)
         distance_active = chosen(obs["uses_dist"], action[..., 0].long())
         floor = uniform_divergence(dist.cmd, obs, entropies, distance_active)
-        loss = loss + cfg.entropy_floor * masked_mean(sum(floor), active)
+        floor_weights = (1., cfg.alpha_dir / cfg.alpha, cfg.alpha_dist / cfg.alpha) if cfg.alpha > 0 else (1., 1., 1.)
+        loss = loss + cfg.entropy_floor * sum(w * masked_mean(f, active) for w, f in zip(floor_weights, floor))
     movement = action[..., 0] <= Cmd.MOVE
     metrics = dict(loss=loss, policy_loss=policy_loss, value_bce=bce, aux_hp=aux_hp, aux_belief=aux_belief,
                    anchor_kl=kl, clip_move=masked_mean(clipped_mask, active & movement),
