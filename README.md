@@ -1,6 +1,6 @@
 # 环形竞技场
 
-六级 1v1 研究环境，支持 13 位英雄的镜像与跨英雄对局。默认擂台半径 **1000 码**，起始间距 650–950 码。裁判以 30 Hz 推进，策略以 15 Hz 决策，每席观察到的对手公开状态延迟 200 ms。跨英雄对局超时后按剩余生命比例判胜。 [13 英雄接口与兼容性](spec/ROSTER13.md)
+六级 1v1 研究环境，支持 13 位英雄的镜像与跨英雄对局。默认擂台半径 **1000 码**，起始间距 650–950 码。裁判以 30 Hz 推进，策略以 15 Hz 决策，每席观察到的对手公开状态延迟 200 ms。跨英雄对局超时后按剩余生命比例判胜。 [13 英雄机制](spec/ROSTER13.md)
 
 训练、固定种子评测、回放与本地人机共用一个 C++17/OpenMP 扩展。浏览器内的原创 3D 表现由裁判快照驱动。多英雄观测、快照和权重接口见 [多英雄接口契约](spec/MULTI_CHAMPION_CONTRACT.md)。
 
@@ -35,7 +35,7 @@ tmux new-session -d -s lolrl-all-13 -c /home/sky/RL/LOLRL ./scripts/run.sh
 tmux attach -t lolrl-all-13
 ```
 
-`run.sh` 默认对 13 英雄池做无限 CUDA 自对弈，输出至 `runs/all-champions`。按 `Ctrl+C` 后等待本轮结束，脚本会保存训练状态、最新策略和图表。再次执行同一条 `run.sh` 命令时，自动续训使用已保存的配方、参数表、种子和评测设置。
+`run.sh` 默认对 13 英雄池做无限 CUDA 自对弈，输出至 `runs/all-champions-v4`。按 `Ctrl+C` 后等待本轮结束，脚本会保存训练状态、最新策略和图表。再次执行同一条 `run.sh` 命令时，自动续训使用已保存的配方、参数表、种子和评测设置。
 
 ```bash
 ./scripts/train.sh --out runs/aatrox-default --device cuda --envs 512 --updates 1500 --champions aatrox
@@ -45,9 +45,9 @@ tmux attach -t lolrl-all-13
 
 `--updates` 是累计目标，`--hours` 是累计运行时长上限。CUDA 默认开启 BF16，`--compile` 开启 PyTorch 编译。`--champions aatrox,darius` 在每局随机交换两名斗士的席位。用 `--set key=value` 覆盖训练配方，用 `--spec`、`--radius`、`--delay-ms`、`--limit` 和 `--decision-ticks` 配置规则。续训沿用相同出战规则、训练配方和评测种子。 [Recipe 源码](ataraxos/learning.py)
 
-默认配方启用分头 RIPO、前向 EMAgnet、特权 Critic 和 PFSP。行为策略及导出的胜率头使用延迟观测。训练价值估计额外读取即时观测。均匀磁铁模式保持原退火日程，EMAgnet 使用独立于部署 EMA 的慢速参数平均。快照与评测每 50 轮，图和检查点每 25 轮，回放每 75 轮。向训练 Python 进程发送 `SIGTERM` 会在当前更新结束后保存。
+默认配方启用分头 RIPO、前向 EMAgnet、特权 Critic 和 PFSP。`./scripts/run_1v1.sh` 使用同一架构训练剑魔镜像，输出至 `runs/aatrox-1v1-v4`。Actor 通过实体注意力、对位 FiLM 和两层残差 LSTM 编码延迟观测，再依次选择命令、方向和距离。Critic 同时读取即时观测和 Actor 的可见性、延迟与动作上下文。均匀磁铁模式保持原退火日程，EMAgnet 使用独立于部署 EMA 的慢速参数平均。快照与评测每 50 轮，图和检查点每 25 轮，回放每 75 轮。向训练 Python 进程发送 `SIGTERM` 会在当前更新结束后保存。
 
-`training.pt` 保存优化器、部署 EMA、磁铁、Critic、近期和归档对手、PFSP 统计、裁判状态、GRU 前缀及 RNG。`snapshots/` 保存可部署的 EMA，Web 和锦标赛也能加载升级前的策略权重。`logs/` 记录逐轮训练与固定开局双向换边评测，`plots/` 和 `replays/` 定期更新。胜率图用实际获胜局数计算 Wilson 区间，得分率将平局记为 0.5。
+`training.pt` 保存优化器、部署 EMA、磁铁、Critic、近期和归档对手、PFSP 统计、裁判状态、压缩观测前缀、LSTM 的 `h/c` 及 RNG。`snapshots/` 保存可部署的 EMA。训练、Web 和锦标赛统一读取 v4 权重。`logs/` 记录逐轮训练与固定开局双向换边评测，`plots/` 和 `replays/` 定期更新。胜率图用实际获胜局数计算 Wilson 区间，得分率将平局记为 0.5。
 
 ## 配方对照与锦标赛
 
