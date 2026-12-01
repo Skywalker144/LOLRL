@@ -1,6 +1,30 @@
 """Empirical zero-sum equilibrium on mutually evaluated historical policies."""
 import numpy as np
-from scipy.optimize import linprog
+from scipy.optimize import linprog, minimize
+from scipy.special import expit
+
+
+def bradley_terry(wins, games):
+    """Fit all players jointly, with a weak prior for otherwise unbeaten entries."""
+    n = len(games)
+    a, b = np.triu_indices(n, 1)
+    counts = games[a, b]
+    played = counts > 0
+    a, b, counts = a[played], b[played], counts[played]
+    actual = wins[a, b]
+
+    def loss(weights):
+        diff = weights[a] - weights[b]
+        residual = counts * expit(diff) - actual
+        grad = weights.copy()
+        np.add.at(grad, a, residual)
+        np.add.at(grad, b, -residual)
+        return np.dot(counts, np.logaddexp(0., diff)) - np.dot(actual, diff) + .5*np.dot(weights, weights), grad
+
+    fit = minimize(loss, np.zeros(n), jac=True, method="L-BFGS-B")
+    if not fit.success:
+        raise RuntimeError(f"Bradley–Terry fit failed: {fit.message}")
+    return 1000 + 400/np.log(10)*fit.x
 
 
 def solve(payoff):
