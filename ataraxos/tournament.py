@@ -7,8 +7,6 @@ from pathlib import Path
 import re
 
 import numpy as np
-from scipy.optimize import minimize
-from scipy.special import expit
 import torch
 
 from .arena import (Batch, CHAMPIONS, entity_limit, load_champion, parse_champions, select_obs,
@@ -18,7 +16,7 @@ from .bots import BOTS, actions
 from .evaluation import amp, load_model
 from .monitoring import save, style, plt
 from .policy import tensor_obs
-from .population import solve
+from .population import bradley_terry, solve
 
 
 @dataclass
@@ -125,26 +123,6 @@ def play_leg(entrants, spec, seeds, *, device, threads, temperature, salt):
         completed |= done
         turn += 1
     return scores
-
-
-def bradley_terry(wins, games):
-    """Fit all players jointly, with a weak prior for otherwise unbeaten entries."""
-    n = len(games)
-    a, b = np.triu_indices(n, 1)
-    counts, actual = games[a, b], wins[a, b]
-
-    def loss(weights):
-        diff = weights[a] - weights[b]
-        residual = counts * expit(diff) - actual
-        grad = weights.copy()
-        np.add.at(grad, a, residual)
-        np.add.at(grad, b, -residual)
-        return np.dot(counts, np.logaddexp(0., diff)) - np.dot(actual, diff) + .5*np.dot(weights, weights), grad
-
-    fit = minimize(loss, np.zeros(n), jac=True, method="L-BFGS-B")
-    if not fit.success:
-        raise RuntimeError(f"Bradley–Terry fit failed: {fit.message}")
-    return 1000 + 400/math.log(10)*fit.x
 
 
 def round_robin(entrants, roster, specs, *, pairs, seed, device, threads, temperature, cross_only=False):
