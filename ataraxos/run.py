@@ -14,7 +14,7 @@ import torch
 
 from .arena import SPEC, load_champion, load_spec, parse_champions, spec_champions
 from .artifacts import align, append, rows, save, write_json
-from .evaluation import evaluate, replay, tactics
+from .evaluation import evaluate, global_elo, replay, select_eval_opponents, tactics
 from .learning import MAGNET_MODES, Recipe
 from .monitoring import render
 from .population import empirical
@@ -167,16 +167,22 @@ def run(args):
         if trainer.update in rating:
             return
         eligible = [key for key in trainer.eligible_opponents() if key < trainer.update and key in rating]
-        known = {key: trainer.pool_model(key) for key in eligible[-3:]}
+        known = {key: trainer.pool_model(key) for key in select_eval_opponents(eligible, anchors=6, recent=2)}
         output = evaluate(trainer.ema,known,rating,spec,device=trainer.device,bf16=cfg.bf16,
                           threads=cfg.threads,**panel_config)
         output["update"] = trainer.update
-        output["population"] = empirical([*evaluations, output])
+        hist_scores = [sum(scores) / len(scores) for scores in output["historical"].values() if scores]
+        output["hist_mean_score"] = sum(hist_scores) / len(hist_scores) if hist_scores else None
+        output["hist_min_score"] = min(hist_scores) if hist_scores else None
+        history = [*evaluations, output]
+        output["global_elo"] = global_elo(history).get(trainer.update, 1000.)
+        output["population"] = empirical(history, max_size=8)
         evaluations.append(output)
         rating[trainer.update] = output["elo"]
         append(eval_file,output)
         print(json.dumps(dict(update=trainer.update,evaluation={k: round(v["score"],4)
                          for k,v in output["bots"].items()},elo=round(output["elo"],1),
+                              global_elo=round(output["global_elo"],1),
                               panel_seconds=round(output["panel_seconds"],2))),flush=True)
 
     def replays():
