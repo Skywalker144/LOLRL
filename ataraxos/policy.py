@@ -349,7 +349,7 @@ def divergence(current, old, obs, action, magnet=None, magnet_mode="uniform"):
         regularizer = tuple(torch.zeros_like(e) for e in ent)
     elif magnet_mode in ("emagnet_fwd", "window_fwd"):
         regularizer = chain_kl(magnet, current, uses_dir, sampled_distance)
-    elif magnet_mode in ("emagnet_rev", "window_rev"):
+    elif magnet_mode in ("emagnet_rev", "window_rev", "mix_rev"):
         regularizer = chain_kl(current, magnet, uses_dir, sampled_distance)
     else:
         raise ValueError(f"Unknown magnet mode {magnet_mode!r}")
