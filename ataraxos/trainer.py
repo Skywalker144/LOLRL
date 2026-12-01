@@ -1,4 +1,5 @@
 """Rollout collection, frozen opponents, BPTT and reproducible training state."""
+from bisect import insort
 from collections import deque
 from contextlib import nullcontext
 from copy import deepcopy
@@ -14,7 +15,7 @@ from torch.nn import functional as F
 from .arena import (ACTION_FIELDS, ENCODER_FIELDS, ENTITY_FIELDS, FIELDS, Batch, CHAMPIONS, Cmd, METRICS,
                     NUM_CMDS, NUM_DIRS, NUM_DISTS, OBS_SHAPES, SEAT_METRICS, entity_limit, select_obs,
                     spec_champions)
-from .learning import Recipe, auxiliary_targets, lambda_returns, masked_mean, objective, segments
+from .learning import Recipe, auxiliary_targets, lambda_returns, masked_mean, objective, parse_spans, segments
 from .policy import (ActionLogits, Policy, PrivilegedCritic, chosen, command_row, entropy, logs, mix_magnets,
                      reset_hidden)
 
@@ -145,6 +146,7 @@ class Trainer:
         self.ema = deepcopy(self.net).eval().requires_grad_(False)
         self.magnet = deepcopy(self.ema) if cfg.magnet_mode.startswith("emagnet_") else None
         self.magnet_ready = False
+        self.magnet_keys: list[int] = []
         self.magnet_window: list[Policy] = []
         self.h_mag_window: list[torch.Tensor] = []
         self.critic = PrivilegedCritic(cfg.critic_width, cfg.layers, cfg.entity_dim).to(self.device) if cfg.privileged_critic else None
@@ -169,10 +171,12 @@ class Trainer:
         self.assignment = np.full((cfg.envs, 2), -1, dtype=np.int64)
         self.pool = {}
         self.recent = deque(maxlen=cfg.pool_size)
-        self.archive = deque(maxlen=cfg.archive_size)
+        self.archive: list[int] = []
         self.pfsp_outcomes = {}
         self.active_models = {}
+        self.active_roster: list[int] = []
         self.snapshot()
+        self.refresh_active_roster()
         self.assign(np.arange(cfg.envs))
         if cfg.magnet_warmup == 0:
             self.refresh(capture_magnet=True)
@@ -189,14 +193,24 @@ class Trainer:
         self.assignment[ids] = -1
         freeze = ids[self.rng.random(len(ids)) < self.cfg.historical]
         if len(freeze):
-            eligible = self.eligible_opponents()
-            weights = self.pfsp_weights(eligible) if self.cfg.pfsp else None
-            picks = self.rng.choice(eligible, len(freeze), p=weights)
+            candidates = self.active_roster or self.eligible_opponents()
+            weights = self.pfsp_weights(candidates) if self.cfg.pfsp else None
+            picks = self.rng.choice(candidates, len(freeze), p=weights)
             self.assignment[freeze, self.rng.integers(0, 2, len(freeze))] = picks
         self.prune_pool()
 
     def eligible_opponents(self):
         return sorted(set(self.recent) | set(self.archive))
+
+    def refresh_active_roster(self):
+        eligible = self.eligible_opponents()
+        count = self.cfg.active_opponents
+        if len(eligible) <= count:
+            self.active_roster = eligible
+        else:
+            weights = self.pfsp_weights(eligible) if self.cfg.pfsp else None
+            self.active_roster = sorted(self.rng.choice(eligible, count, replace=False, p=weights).tolist())
+        self.prune_pool()
 
     def win_rate(self, opponent):
         scores = self.pfsp_outcomes[opponent]
@@ -205,7 +219,10 @@ class Trainer:
     def pfsp_weights(self, opponents):
         # In log space even a large exponent leaves finite relative weights.
         loss = np.log([1. - self.win_rate(key) for key in opponents])
-        weights = np.exp((loss - loss.max()) * self.cfg.pfsp_power)
+        # Keep every candidate reachable when sampling distinct opponents.
+        with np.errstate(over="ignore"):
+            scaled = (loss - loss.max()) * self.cfg.pfsp_power
+        weights = np.exp(np.maximum(scaled, math.log(np.finfo(float).tiny)))
         return weights / weights.sum()
 
     def record_results(self, done, outcomes):
@@ -216,17 +233,27 @@ class Trainer:
 
     def snapshot(self):
         key = self.update
-        self.pool[key] = cpu_weights(self.ema)
-        self.pfsp_outcomes[key] = deque(maxlen=PFSP_WINDOW)
-        if key % self.cfg.snapshot_every == 0:
+        if key not in self.pool:
+            self.pool[key] = cpu_weights(self.ema)
+            self.pfsp_outcomes[key] = deque(maxlen=PFSP_WINDOW)
+        if key % self.cfg.snapshot_every == 0 and key not in self.recent:
             self.recent.append(key)
-        if key and key % self.cfg.archive_every == 0:
-            self.archive.append(key)
+        size = self.cfg.archive_size
+        if key and size and key % self.cfg.archive_every == 0 and key not in self.archive:
+            insort(self.archive, key)
+            if len(self.archive) > size:
+                if size == 1:
+                    self.archive[:] = self.archive[-1:]
+                elif size == 2:
+                    self.archive[:] = [self.archive[0], self.archive[-1]]
+                else:
+                    index = min(range(1, len(self.archive) - 1), key=lambda i: self.archive[i + 1] - self.archive[i - 1])
+                    self.archive.pop(index)
         self.prune_pool()
 
     def prune_pool(self):
-        active = set(self.assignment.ravel())
-        keep = active | set(self.eligible_opponents())
+        active = set(self.assignment.ravel()) | set(self.active_roster)
+        keep = active | set(self.eligible_opponents()) | set(self.magnet_keys)
         self.pool = {key: weights for key, weights in self.pool.items() if key in keep}
         self.pfsp_outcomes = {key: outcomes for key, outcomes in self.pfsp_outcomes.items() if key in keep}
         self.active_models = {key: model for key, model in self.active_models.items() if key in active}
@@ -234,8 +261,11 @@ class Trainer:
     def pool_model(self, key):
         if key in self.active_models:
             return self.active_models[key]
+        return self.frozen_model(self.pool[key])
+
+    def frozen_model(self, weights):
         model = deepcopy(self.ema)
-        model.load_state_dict(self.pool[key])
+        model.load_state_dict(weights)
         return model
 
     def tensor(self, arr):
@@ -303,6 +333,7 @@ class Trainer:
 
     @torch.no_grad()
     def collect(self):
+        self.refresh_active_roster()
         t, s = self.steps, self.size
         o = self.observation_storage((t, s), ACTOR_FIELDS)
         logits = self.logits_storage(t, s)
@@ -528,25 +559,50 @@ class Trainer:
             lengths = torch.from_numpy(self.age[group])
             yield self.tensor(group), lengths, int(lengths[-1])
 
+    def desired_mix_keys(self) -> list[int]:
+        keys = [key for key in self.eligible_opponents() if 0 < key <= self.update]
+        if not keys or self.update < self.cfg.magnet_warmup:
+            return []
+        targets = (max(self.cfg.magnet_warmup, round(span * self.update))
+                   for span in parse_spans(self.cfg.magnet_spans))
+        return list(dict.fromkeys(min(keys, key=lambda key: (abs(key - target), -key)) for target in targets))
+
     @torch.no_grad()
     def refresh(self, *, capture_magnet=False):
         """Recompute recurrent states in their updated networks' hidden spaces."""
         def prefix_at(prefix, seats, steps):
             return {key: field[seats, :steps].transpose(0, 1) for key, field in prefix.items()}
 
-        new_snapshot = None
+        entering = []
         if capture_magnet and self.update >= self.cfg.magnet_warmup:
             if self.magnet is not None and not self.magnet_ready:
                 self.magnet.load_state_dict(self.ema.state_dict())
                 self.magnet_ready = True
+            elif self.cfg.magnet_mode == "mix_rev":
+                wanted = self.desired_mix_keys() or [0]
+                if wanted != self.magnet_keys:
+                    cached = dict(zip(self.magnet_keys, zip(self.magnet_window, self.h_mag_window)))
+                    for key in wanted:
+                        if key not in cached:
+                            model = self.frozen_model(self.pool[key])
+                            hidden = model.initial(self.size, self.device)
+                            cached[key] = model, hidden
+                            entering.append((model, hidden))
+                    self.magnet_window = [cached[key][0] for key in wanted]
+                    self.h_mag_window = [cached[key][1] for key in wanted]
+                    self.magnet_keys = wanted
+                    self.prune_pool()
+                self.magnet_ready = bool(self.magnet_window)
             elif (self.cfg.magnet_mode.startswith("window_")
                   and (self.update - self.cfg.magnet_warmup) % self.cfg.magnet_interval == 0):
-                new_snapshot = deepcopy(self.ema).eval().requires_grad_(False)
-                self.magnet_window.append(new_snapshot)
-                self.h_mag_window.append(new_snapshot.initial(self.size, self.device))
+                model = deepcopy(self.ema)
+                hidden = model.initial(self.size, self.device)
+                self.magnet_window.append(model)
+                self.h_mag_window.append(hidden)
                 if len(self.magnet_window) > self.cfg.magnet_window:
                     self.magnet_window.pop(0)
                     self.h_mag_window.pop(0)
+                entering.append((model, hidden))
                 self.magnet_ready = True
 
         idx = np.flatnonzero((self.age > 0) & (self.assignment.reshape(-1) == -1))
@@ -554,13 +610,14 @@ class Trainer:
         with self.amp():
             for gpu, lengths, steps in self.prefix_groups(idx):
                 self.h[:, :, gpu] = self.net.rehydrate(prefix_at(self.prefix, gpu, steps), lengths)
-            if ema_active or new_snapshot or self.critic:
+            if ema_active or entering or self.critic:
                 for gpu, lengths, steps in self.prefix_groups(np.flatnonzero(self.age > 0)):
-                    if ema_active:
-                        self.h_mag[:, :, gpu] = self.magnet.rehydrate(prefix_at(self.prefix, gpu, steps), lengths)
-                    if new_snapshot:
-                        self.h_mag_window[-1][:, :, gpu] = new_snapshot.rehydrate(
-                            prefix_at(self.prefix, gpu, steps), lengths)
+                    if ema_active or entering:
+                        prefix = prefix_at(self.prefix, gpu, steps)
+                        if ema_active:
+                            self.h_mag[:, :, gpu] = self.magnet.rehydrate(prefix, lengths)
+                        for model, hidden in entering:
+                            hidden[:, :, gpu] = model.rehydrate(prefix, lengths)
                     if self.critic:
                         self.h_critic[:, :, gpu] = self.critic.rehydrate(prefix_at(self.prefix_priv, gpu, steps), lengths)
 
@@ -640,9 +697,9 @@ class Trainer:
             metrics["grad_norm"] = norm
             weighted.append((active.sum(), torch.stack(tuple(metrics.values())).detach()))
         self.update += 1
-        self.refresh(capture_magnet=True)
         if self.update % cfg.snapshot_every == 0 or (cfg.archive_size and self.update % cfg.archive_every == 0):
             self.snapshot()
+        self.refresh(capture_magnet=True)
         total = sum(w for w, _ in weighted)
         aggregated = sum(w * vals for w, vals in weighted) / total
         result = dict(zip(metrics, aggregated.cpu().tolist()))
@@ -683,12 +740,13 @@ class Trainer:
         age = torch.from_numpy(self.age.copy())
         payload = self.policy_payload() | dict(
             kind="mirror-training", net=cpu_weights(self.net), optim=deepcopy(self.optimizer.state_dict()), pool=self.pool,
-            recent=list(self.recent), archive=list(self.archive),
+            recent=list(self.recent), archive=list(self.archive), active_roster=list(self.active_roster),
             pfsp_outcomes={key: list(scores) for key, scores in self.pfsp_outcomes.items()},
             assignment=torch.from_numpy(self.assignment.copy()), native=self.batch.state(),
             age=age, prefix_packed=_pack_prefix(self.prefix, self.age),
             hidden=self.h.to("cpu", copy=True), seed=self.seed, grad_steps=self.grad_steps, lr_scale=self.lr_scale,
-            magnet_ready=self.magnet_ready, magnet_window=[cpu_weights(model) for model in self.magnet_window],
+            magnet_ready=self.magnet_ready, magnet_keys=list(self.magnet_keys),
+            magnet_window=[cpu_weights(model) for model in self.magnet_window],
             hidden_mag_window=[h.to("cpu", copy=True) for h in self.h_mag_window],
             numpy_rng=self.rng.bit_generator.state, torch_rng=torch.get_rng_state(), generator=self.generator.get_state(),
             cuda_rng=torch.cuda.get_rng_state(self.device) if self.device.type == "cuda" else None,
@@ -731,11 +789,10 @@ class Trainer:
         if self.magnet:
             self.magnet.load_state_dict(data["magnet"])
             self.h_mag = data["hidden_mag"].to(self.device)
+        self.magnet_keys = list(data["magnet_keys"])
         self.magnet_window, self.h_mag_window = [], []
         for weights, hidden in zip(data["magnet_window"], data["hidden_mag_window"], strict=True):
-            model = deepcopy(self.ema)
-            model.load_state_dict(weights)
-            self.magnet_window.append(model)
+            self.magnet_window.append(self.frozen_model(weights))
             self.h_mag_window.append(hidden.to(self.device))
         if self.critic:
             self.critic.load_state_dict(data["critic"])
@@ -751,7 +808,8 @@ class Trainer:
                      for key, weights in data["pool"].items()}
         self.active_models.clear()
         self.recent = deque(data["recent"], maxlen=self.cfg.pool_size)
-        self.archive = deque(data["archive"], maxlen=self.cfg.archive_size)
+        self.archive = list(data["archive"])
+        self.active_roster = list(data["active_roster"])
         self.pfsp_outcomes = {key: deque(scores, maxlen=PFSP_WINDOW) for key, scores in data["pfsp_outcomes"].items()}
         self.rng.bit_generator.state = data["numpy_rng"]
         torch.set_rng_state(data["torch_rng"])

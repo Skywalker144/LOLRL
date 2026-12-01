@@ -12,7 +12,7 @@ from matplotlib.ticker import MaxNLocator, PercentFormatter
 
 from .arena import CHAMPIONS, Cmd, NUM_CMDS, NUM_DIRS, NUM_DISTS
 from .artifacts import atomic, rows
-from .evaluation import wilson
+from .evaluation import global_elo, wilson
 
 COLORS = ("#61afef", "#98c379", "#e5c07b", "#e06c75", "#c678dd", "#56b6c2", "#d19a66")
 CHAMPION_ZH = {
@@ -173,6 +173,8 @@ def _run_status(config, train, evals):
                 detail.append(f"w={config['magnet_window']}")
             if "magnet_interval" in config:
                 detail.append(f"every={config['magnet_interval']}")
+        if mode == "mix_rev" and "magnet_spans" in config:
+            detail.append(f"spans={config['magnet_spans']}")
         if mode != "uniform" and "magnet_warmup" in config:
             detail.append(f"warmup={config['magnet_warmup']}")
         recipe = " / ".join(filter(None, (config.get("algo"), mode)))
@@ -203,28 +205,29 @@ def _placeholder(ax, title, message):
 
 def _historical_scores(ax, evals, champion):
     data = []
-    latest = None
+    scores = {}
     for r in evals:
-        history = {int(key): scores for key, scores in (r.get("historical") or {}).items() if scores}
-        score = ((r.get("by_champion") or {}).get(champion) or {}).get("hist_score", r.get("hist_score"))
-        if score is None and history:
-            score = sum(map(sum, history.values())) / sum(map(len, history.values()))
-        data.append({"update": r["update"], "hist_score": score})
-        if history:
-            opponent = max(history)
-            outcomes = history[opponent]
-            latest = opponent, outcomes.count(1.) / len(outcomes), len(outcomes)
-    series(ax, "EMA 对近期历史快照的平均得分率", data, (("hist_score", "平均得分"),), normalized=True)
+        scores = {int(key): sum(values) / len(values) for key, values in (r.get("historical") or {}).items() if values}
+        mean, worst = r.get("hist_mean_score"), r.get("hist_min_score")
+        if scores:
+            mean = sum(scores.values()) / len(scores) if mean is None else mean
+            worst = min(scores.values()) if worst is None else worst
+        if mean is None:
+            mean = ((r.get("by_champion") or {}).get(champion) or {}).get("hist_score", r.get("hist_score"))
+        data.append({"update": r["update"], "hist_score": mean, "hist_min_score": worst})
+    series(ax, "EMA 对历史快照的得分率", data,
+           (("hist_score", "平均历史得分"), ("hist_min_score", "最差历史得分")), normalized=True)
     ax.axhline(.5, ls="--", c=REFERENCE, lw=1)
-    if latest is not None:
-        opponent, wins, games = latest
-        ax.text(.98, .03, f"最近快照 · 第 {opponent:,} 轮 · 胜率 {wins:.1%}（{games} 局）",
+    if scores:
+        opponent = min(scores, key=lambda key: (scores[key], key))
+        ax.text(.98, .03, f"最难快照 · 第 {opponent:,} 轮 · 得分 {scores[opponent]:.1%}",
                 ha="right", va="bottom", transform=ax.transAxes, fontsize=9,
                 bbox=dict(facecolor="#21252b", edgecolor="none", alpha=.9))
 
 
 def _render_evaluation(evals, folder, status, single_champ):
-    fig, ax = figure(2, 2, "固定种子评测与种群博弈", status, cell_w=6.2, cell_h=4.1)
+    multi = single_champ is None
+    fig, ax = figure(3 if multi else 2, 2, "固定种子评测与种群博弈", status, cell_w=6.2, cell_h=4.1)
     ax[0].set_title("EMA 对脚本的胜率及 95% Wilson 区间", loc="left")
     bot_names = dict.fromkeys(name for r in evals for name in (r.get("bots") or {}))
     handles = []
@@ -242,7 +245,11 @@ def _render_evaluation(evals, folder, status, single_champ):
     ax[0].set_ylim(-.03, 1.03)
     _update_axis(ax[0])
 
-    series(ax[1], "历史快照 Elo", evals, (("elo", "固定历史对手"),), fmt=".0f")
+    if any(scores and int(key) != r["update"] for r in evals for key, scores in (r.get("historical") or {}).items()):
+        ratings = [{"update": key, "global_elo": rating} for key, rating in global_elo(evals).items()]
+        series(ax[1], "全局 BT Elo", ratings, (("global_elo", "全局 BT Elo"),), fmt=".0f")
+    else:
+        series(ax[1], "历史快照 Elo", evals, (("elo", "固定历史对手"),), fmt=".0f")
 
     pop_rows = [
         {"update": r["update"],
@@ -257,9 +264,11 @@ def _render_evaluation(evals, folder, status, single_champ):
     else:
         _placeholder(ax[2], "种群纳什均衡可利用度", "等待 2 个以上历史评测节点")
 
-    if single_champ:
-        _historical_scores(ax[3], evals, single_champ)
-    else:
+    _historical_scores(ax[3], evals, single_champ)
+    if multi:
+        champion_ax = ax[4]
+        ax[5].remove()
+        champion_ax.set_subplotspec(champion_ax.get_gridspec()[-1, :])
         latest_by_champ = next((r["by_champion"] for r in reversed(evals) if r.get("by_champion")), {})
         entries = sorted(((name, v["bot_score"], v.get("bot_games", 0)) for name, v in latest_by_champ.items()
                           if v.get("bot_score") is not None and math.isfinite(v["bot_score"])), key=lambda item: item[1])
@@ -270,17 +279,17 @@ def _render_evaluation(evals, folder, status, single_champ):
             games = [g for _, _, g in entries]
             y = np.arange(len(entries))
             bar_colors = ["#98c379" if v >= .55 else "#61afef" if v >= .45 else "#e06c75" for v in vals]
-            ax[3].barh(y, vals, color=bar_colors, height=.68)
-            ax[3].axvline(.5, ls="--", c="#768398", lw=1)
-            ax[3].set_xlim(0, 1.16)
-            ax[3].set_yticks(y, labels)
-            ax[3].set_xlabel("对脚本评测得分")
-            ax[3].set_title(title, loc="left")
-            ax[3].grid(axis="x", alpha=.66)
+            champion_ax.barh(y, vals, color=bar_colors, height=.68)
+            champion_ax.axvline(.5, ls="--", c="#768398", lw=1)
+            champion_ax.set_xlim(0, 1.16)
+            champion_ax.set_yticks(y, labels)
+            champion_ax.set_xlabel("对脚本评测得分")
+            champion_ax.set_title(title, loc="left")
+            champion_ax.grid(axis="x", alpha=.66)
             for idx, (v, g) in enumerate(zip(vals, games)):
-                ax[3].text(min(1.02, v + .015), idx, f"{v:.0%} ({g})", va="center", fontsize=8, color="#d8dee9")
+                champion_ax.text(min(1.02, v + .015), idx, f"{v:.0%} ({g})", va="center", fontsize=8, color="#d8dee9")
         else:
-            _placeholder(ax[3], title, "暂无分英雄评测样本")
+            _placeholder(champion_ax, title, "暂无分英雄评测样本")
     save(fig, folder, "evaluation.png")
 
 

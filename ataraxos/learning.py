@@ -6,10 +6,21 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from .arena import Cmd, NUM_CMDS
-from .policy import chosen, divergence, logs, logp, logp_heads, uniform_divergence
+from .arena import Cmd, NUM_CMDS, NUM_DIRS, NUM_DISTS
+from .policy import chosen, divergence, entropy, logs, logp, logp_heads, uniform_divergence
 
-MAGNET_MODES = ("uniform", "emagnet_fwd", "emagnet_rev", "window_fwd", "window_rev")
+MAGNET_MODES = ("uniform", "emagnet_fwd", "emagnet_rev", "window_fwd", "window_rev", "mix_rev")
+
+
+def parse_spans(spec: str) -> tuple[float, ...]:
+    message = "magnet_spans must be a comma-separated list of strictly increasing fractions in (0, 1]"
+    try:
+        spans = tuple(float(part) for part in spec.split(","))
+    except (AttributeError, ValueError) as exc:
+        raise ValueError(message) from exc
+    if not all(0 < span <= 1 for span in spans) or any(a >= b for a, b in zip(spans, spans[1:])):
+        raise ValueError(message)
+    return spans
 
 
 @dataclass
@@ -36,13 +47,19 @@ class Recipe:
     alpha_dir: float = 0.006
     alpha_dist: float = 0.008
     alpha_tail: float = 0.001
-    magnet_mode: str = "window_rev"
-    magnet_ema: float = 0.9994
+    magnet_mode: str = "mix_rev"
+    magnet_spans: str = "0.5,0.75,0.9"
+    magnet_ema: float = 0.9997
     magnet_weight: float = 0.03
     magnet_warmup: int = 50
     magnet_window: int = 3
     magnet_interval: int = 50
-    entropy_floor: float = 0.003
+    entropy_floor: float = 0.0
+    entropy_barrier: float = 0.5
+    target_ent_cmd: float = 0.22
+    target_ent_move: float = 0.45
+    target_ent_skill: float = 0.15
+    target_ent_dist: float = 0.15
     adv_lambda: float = 0.96
     value_lambda: float = 0.99
     delta: float = 0.01
@@ -58,13 +75,14 @@ class Recipe:
     filter_quantile: float = 0.
     ema: float = 0.999
     ema_warmup: bool = True
-    historical: float = 0.25
+    historical: float = 0.40
     snapshot_every: int = 50
     pool_size: int = 6
     pfsp: bool = True
     pfsp_power: float = 2.0
-    archive_every: int = 150
-    archive_size: int = 12
+    archive_every: int = 100
+    archive_size: int = 64
+    active_opponents: int = 6
     aim_bias: float = 1.1
     bf16: bool = True
     compile: bool = False
@@ -76,6 +94,8 @@ class Recipe:
                self.snapshot_every, self.pool_size, self.critic_width, self.archive_every) < 1 \
                 or self.layers not in (1, 2, 3) or self.entity_dim < 4 or self.entity_dim % 4 or self.archive_size < 0:
             raise ValueError("Invalid training dimensions")
+        if type(self.active_opponents) is not int or self.active_opponents < 1:
+            raise ValueError("active_opponents must be a positive integer")
         if not (0 <= self.adv_lambda <= 1 and 0 <= self.value_lambda <= 1
                 and 0 <= self.filter_quantile < 1 and 0 <= self.ema < 1
                 and 0 <= self.historical <= 1 and self.algo in ("ripo", "ppo", "ripo_factored")
@@ -91,6 +111,13 @@ class Recipe:
         if any(type(value) is not int or value < minimum for value, minimum in
                ((self.magnet_warmup, 0), (self.magnet_window, 1), (self.magnet_interval, 1))):
             raise ValueError("Invalid magnet warmup, window or interval")
+        parse_spans(self.magnet_spans)
+        if not 0 <= self.entropy_barrier < math.inf:
+            raise ValueError("entropy_barrier must be finite and nonnegative")
+        for head, size in (("cmd", NUM_CMDS), ("move", NUM_DIRS), ("skill", NUM_DIRS), ("dist", NUM_DISTS)):
+            field = f"target_ent_{head}"
+            if not 0 <= getattr(self, field) <= math.log(size):
+                raise ValueError(f"{field} must be in [0, log({size})]")
         if not (0 <= self.kl_target_low < math.inf and 0 <= self.kl_target_high < math.inf
                 and (self.kl_target_high == 0 or self.kl_target_low <= self.kl_target_high)
                 and 1 <= self.kl_lr_up < math.inf and 0 < self.kl_lr_down <= 1
@@ -203,12 +230,36 @@ def objective(new_logits, value, aux, old_logits, action, obs, advantage, target
     kl, magnets, entropies = divergence(dist, old, obs, action, magnet, effective_mode)
     kl = masked_mean(kl, active)
     magnets = tuple(masked_mean(m, active) for m in magnets)
-    entropy = tuple(masked_mean(e, active) for e in entropies)
+    mean_entropies = tuple(masked_mean(e, active) for e in entropies)
     loss = policy_loss + cfg.value_weight * bce + cfg.auxiliary_weight * (aux_hp + aux_belief) + cfg.beta * kl \
         + sum(a * k for a, k in zip(alphas, magnets))
-    ema_kl = value.new_zeros(())
-    if use_magnet:
-        ema_kl = sum(magnets)
+    zero = value.new_zeros(())
+    ema_kl = sum(magnets) if use_magnet else zero
+    barrier = zero
+    if use_magnet and cfg.entropy_barrier > 0:
+        cmd_probs = dist.cmd.exp().detach()
+        h_cmd = masked_mean(entropies[0], active)
+        move_w = cmd_probs[..., Cmd.MOVE] * obs["uses_dir"][..., Cmd.MOVE]
+        move_share = masked_mean(move_w, active)
+        dir_entropy = entropy(dist.direction)
+        h_move = masked_mean(dir_entropy[..., Cmd.MOVE] * move_w, active) / move_share.clamp_min(1e-6)
+        skill_mask = obs["uses_dir"].clone()
+        skill_mask[..., Cmd.MOVE] = False
+        skill_w = cmd_probs * skill_mask
+        skill_share = masked_mean(skill_w.sum(-1), active)
+        h_skill = masked_mean((dir_entropy * skill_w).sum(-1), active) / skill_share.clamp_min(1e-6)
+        dist_active = active & chosen(obs["uses_dist"], action[..., 0].long())
+        dist_count = dist_active.sum()
+        dist_share = dist_count / active.sum().clamp_min(1)
+        h_dist = (entropy(dist.distance) * dist_active).sum() / dist_count.clamp_min(1)
+        barrier = (
+            F.relu(cfg.target_ent_cmd - h_cmd).square()
+            + torch.where(move_share > 1e-6, move_share * F.relu(cfg.target_ent_move - h_move).square(), zero)
+            + torch.where(skill_share > 1e-6, skill_share * F.relu(cfg.target_ent_skill - h_skill).square(), zero)
+            + torch.where(dist_count > 0, dist_share * F.relu(cfg.target_ent_dist - h_dist).square(), zero)
+        )
+        loss = loss + cfg.entropy_barrier * barrier
+    if use_magnet and cfg.entropy_floor > 0:
         distance_active = chosen(obs["uses_dist"], action[..., 0].long())
         floor = uniform_divergence(dist.cmd, obs, entropies, distance_active)
         floor_weights = (1., cfg.alpha_dir / cfg.alpha, cfg.alpha_dist / cfg.alpha) if cfg.alpha > 0 else (1., 1., 1.)
@@ -217,8 +268,8 @@ def objective(new_logits, value, aux, old_logits, action, obs, advantage, target
     metrics = dict(loss=loss, policy_loss=policy_loss, value_bce=bce, aux_hp=aux_hp, aux_belief=aux_belief,
                    anchor_kl=kl, clip_move=masked_mean(clipped_mask, active & movement),
                    clip_skill=masked_mean(clipped_mask, active & ~movement), magnet_ema_kl=ema_kl,
-                   filter_retained=selected.sum()/active.sum().clamp_min(1))
-    for name, k, ent in zip(("cmd", "dir", "dist"), magnets, entropy):
+                   entropy_barrier=barrier, filter_retained=selected.sum()/active.sum().clamp_min(1))
+    for name, k, ent in zip(("cmd", "dir", "dist"), magnets, mean_entropies):
         metrics[f"magnet_{name}"] = k
         metrics[f"entropy_{name}"] = ent
     return loss, metrics
