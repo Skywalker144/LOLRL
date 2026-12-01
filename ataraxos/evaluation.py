@@ -10,6 +10,7 @@ from .arena import (Batch, CHAMPIONS, Duel, FIELDS, METRICS, NUM_CMDS, entity_li
                     select_obs, spec_champions, trim_entities)
 from .bots import BOTS, actions
 from .policy import Policy, chosen, command_row, logs, reset_hidden, tensor_obs
+from .population import bradley_terry
 from .trainer import CHECKPOINT_VERSION
 
 INDEX = {name: i for i, name in enumerate(METRICS)}
@@ -76,6 +77,44 @@ def elo(scores, ratings, initial=1000.):
         else:
             hi = mid
     return (lo+hi)/2
+
+
+def select_eval_opponents(eligible, *, anchors=6, recent=2):
+    """Sample evenly across older updates and keep the newest snapshots."""
+    keys = sorted(set(eligible))
+    split = max(0, len(keys) - recent)
+    earlier = keys[:split]
+    indices = np.linspace(0, len(earlier) - 1, min(anchors, len(earlier))).round().astype(int)
+    return [earlier[i] for i in indices] + keys[split:]
+
+
+def global_elo(evaluations) -> dict[int, float]:
+    """Jointly fit all historical results and anchor the earliest update at 1000."""
+    nodes = set()
+    comparisons = []
+    for row in evaluations:
+        current = int(row["update"])
+        nodes.add(current)
+        for key, scores in (row.get("historical") or {}).items():
+            opponent = int(key)
+            nodes.add(opponent)
+            if current != opponent and scores:
+                comparisons.append((current, opponent, sum(scores), len(scores)))
+    if not comparisons:
+        return dict.fromkeys(sorted(nodes), 1000.)
+
+    updates = sorted(nodes)
+    index = {key: i for i, key in enumerate(updates)}
+    wins = np.zeros((len(updates), len(updates)))
+    games = np.zeros_like(wins)
+    for current, opponent, score, count in comparisons:
+        i, j = index[current], index[opponent]
+        wins[i, j] += score
+        wins[j, i] += count - score
+        games[i, j] += count
+        games[j, i] += count
+    ratings = bradley_terry(wins, games)
+    return dict(zip(updates, (1000. + (ratings - ratings[0])).tolist()))
 
 
 def amp(device, enabled):
